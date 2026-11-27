@@ -15,8 +15,9 @@ const (
 )
 
 type Options struct {
-	Self     string
-	StatusFD int
+	Self       string
+	StatusFD   int
+	JobControl bool
 }
 
 type mountOp struct {
@@ -84,7 +85,11 @@ func BwrapArgs(p *policy.Policy, opts Options) ([]string, error) {
 		args = append(args, "--remount-ro", path)
 	}
 
-	args = append(args, "--chdir", p.Cwd, "--", InnerPath, "__inner", "--")
+	args = append(args, "--chdir", p.Cwd, "--", InnerPath, "__inner")
+	if opts.JobControl {
+		args = append(args, "--job-control")
+	}
+	args = append(args, "--")
 	return append(args, p.Command...), nil
 }
 

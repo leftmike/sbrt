@@ -15,6 +15,9 @@ import (
 	"sync/atomic"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
+	"github.com/leftmike/sbrt/inner"
 	"github.com/leftmike/sbrt/policy"
 )
 
@@ -81,8 +84,14 @@ func checkVersion(out string) error {
 	return nil
 }
 
+func foreground(f *os.File) bool {
+	pgrp, err := unix.IoctlGetInt(int(f.Fd()), unix.TIOCGPGRP)
+	return err == nil && pgrp == unix.Getpgrp()
+}
+
 func (b *bwrap) Run(ctx context.Context, p *policy.Policy, px ProxyEndpoint) (int, error) {
-	args, err := BwrapArgs(p, Options{Self: b.self, StatusFD: 3})
+	jobControl := foreground(b.stdio[0])
+	args, err := BwrapArgs(p, Options{Self: b.self, StatusFD: 3, JobControl: jobControl})
 	if err != nil {
 		return 0, err
 	}
@@ -92,10 +101,26 @@ func (b *bwrap) Run(ctx context.Context, p *policy.Policy, px ProxyEndpoint) (in
 		return 0, err
 	}
 	defer pr.Close()
+	extra := []*os.File{pw}
+
+	var stoppedR, resumeW *os.File
+	if jobControl {
+		var stoppedW, resumeR *os.File
+		if stoppedR, stoppedW, err = os.Pipe(); err != nil {
+			return 0, err
+		}
+		defer stoppedR.Close()
+		if resumeR, resumeW, err = os.Pipe(); err != nil {
+			stoppedW.Close()
+			return 0, err
+		}
+		defer resumeW.Close()
+		extra = append(extra, stoppedW, resumeR)
+	}
 
 	cmd := exec.CommandContext(ctx, b.path, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = b.stdio[0], b.stdio[1], b.stdio[2]
-	cmd.ExtraFiles = []*os.File{pw}
+	cmd.ExtraFiles = extra
 	cmd.Env = []string{}
 
 	signal.Ignore(syscall.SIGINT, syscall.SIGQUIT)
@@ -103,11 +128,17 @@ func (b *bwrap) Run(ctx context.Context, p *policy.Policy, px ProxyEndpoint) (in
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigs)
 
-	if err := cmd.Start(); err != nil {
-		pw.Close()
+	err = cmd.Start()
+	for _, f := range extra {
+		f.Close()
+	}
+	if err != nil {
 		return 0, err
 	}
-	pw.Close()
+	if jobControl {
+		go b.relayJobControl(stoppedR, resumeW)
+		defer b.reclaimTerminal()
+	}
 
 	var childPid atomic.Int64
 	exitCode := -1
@@ -162,6 +193,36 @@ loop:
 		return 128 + int(ws.Signal()), nil
 	}
 	return 0, &SetupError{Status: ee.ExitCode(), Hints: userNSHints()}
+}
+
+func (b *bwrap) relayJobControl(stopped, resume *os.File) {
+	cont := make(chan os.Signal, 1)
+	signal.Notify(cont, syscall.SIGCONT)
+	defer signal.Stop(cont)
+
+	var buf [1]byte
+	for {
+		if _, err := stopped.Read(buf[:]); err != nil {
+			return
+		}
+		for len(cont) > 0 {
+			<-cont
+		}
+		syscall.Kill(-unix.Getpgrp(), syscall.SIGTSTP)
+		<-cont
+		msg := byte(inner.ResumeBackground)
+		if foreground(b.stdio[0]) {
+			msg = inner.ResumeForeground
+		}
+		if _, err := resume.Write([]byte{msg}); err != nil {
+			return
+		}
+	}
+}
+
+func (b *bwrap) reclaimTerminal() {
+	signal.Ignore(syscall.SIGTTOU)
+	unix.IoctlSetPointerInt(int(b.stdio[0].Fd()), unix.TIOCSPGRP, unix.Getpgrp())
 }
 
 func readSysctl(path string) string {

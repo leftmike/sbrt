@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 var sbrtBin string
@@ -239,5 +242,60 @@ func TestSandboxSignals(t *testing.T) {
 		if exitCode(err) != 3 || !strings.Contains(string(rest), "got signal") {
 			t.Errorf("%v: exit %d, output %q", sig, exitCode(err), rest)
 		}
+	}
+}
+
+func openPty(t *testing.T) (*os.File, *os.File) {
+	t.Helper()
+	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+	if err != nil {
+		t.Skipf("no pty: %v", err)
+	}
+	if err := unix.IoctlSetPointerInt(int(master.Fd()), unix.TIOCSPTLCK, 0); err != nil {
+		t.Fatal(err)
+	}
+	n, err := unix.IoctlGetInt(int(master.Fd()), unix.TIOCGPTN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slave, err := os.OpenFile(fmt.Sprintf("/dev/pts/%d", n), os.O_RDWR|syscall.O_NOCTTY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return master, slave
+}
+
+func TestSandboxInteractiveShell(t *testing.T) {
+	se := newSandboxEnv(t)
+	master, slave := openPty(t)
+	defer master.Close()
+
+	cmd := se.command("sh")
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	slave.Close()
+
+	var out strings.Builder
+	done := make(chan struct{})
+	go func() {
+		io.Copy(&out, master)
+		close(done)
+	}()
+	master.Write([]byte("trap 'echo trapped INT' INT; kill -INT $$; exit 3\n"))
+	err := cmd.Wait()
+	master.Close()
+	<-done
+
+	if exitCode(err) != 3 {
+		t.Errorf("exit %d, output:\n%s", exitCode(err), out.String())
+	}
+	if strings.Contains(out.String(), "Cannot set tty process group") {
+		t.Errorf("shell couldn't restore the terminal's process group:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "trapped INT") {
+		t.Errorf("output:\n%s", out.String())
 	}
 }
