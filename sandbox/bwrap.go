@@ -1,11 +1,23 @@
 package sandbox
 
 import (
+	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/leftmike/sbrt/policy"
 )
+
+const (
+	InnerDir  = "/run/sbrt"
+	InnerPath = InnerDir + "/sbrt"
+)
+
+type Options struct {
+	Self     string
+	StatusFD int
+}
 
 type mountOp struct {
 	depth int
@@ -20,8 +32,15 @@ func depth(path string) int {
 	return strings.Count(path, "/")
 }
 
-func BwrapArgs(p *policy.Policy) []string {
-	args := []string{"--unshare-all", "--die-with-parent", "--cap-drop", "ALL", "--clearenv"}
+func BwrapArgs(p *policy.Policy, opts Options) ([]string, error) {
+	if r := p.Covering(InnerDir); r != nil && r.Access != policy.Deny {
+		return nil, fmt.Errorf("%s: granting %s covers %s, which is reserved for sbrt", r.Origin, r.Path, InnerDir)
+	}
+
+	args := []string{"--unshare-all", "--die-with-parent", "--as-pid-1", "--cap-drop", "ALL", "--clearenv"}
+	if opts.StatusFD > 0 {
+		args = append(args, "--json-status-fd", strconv.Itoa(opts.StatusFD))
+	}
 	for _, kv := range p.Env {
 		k, v, _ := strings.Cut(kv, "=")
 		args = append(args, "--setenv", k, v)
@@ -60,12 +79,13 @@ func BwrapArgs(p *policy.Policy) []string {
 			remount = append(remount, m.Path)
 		}
 	}
+	args = append(args, "--ro-bind", opts.Self, InnerPath)
 	for _, path := range remount {
 		args = append(args, "--remount-ro", path)
 	}
 
-	args = append(args, "--chdir", p.Cwd, "--")
-	return append(args, p.Command...)
+	args = append(args, "--chdir", p.Cwd, "--", InnerPath, "__inner", "--")
+	return append(args, p.Command...), nil
 }
 
 func ruleArgs(r policy.Rule) []string {

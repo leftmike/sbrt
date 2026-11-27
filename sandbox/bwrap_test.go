@@ -4,6 +4,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/leftmike/sbrt/policy"
@@ -38,6 +39,7 @@ func TestBwrapArgs(t *testing.T) {
 			{Path: "/", Source: "/", Access: policy.Read, Dir: true},
 			{Path: "/home/u", Source: "/home/u", Access: policy.Read, Dir: true},
 			{Path: "/lib", Source: "/usr/lib", Access: policy.Read, Dir: true},
+			{Path: "/run", Source: "/run", Access: policy.Deny, Dir: true},
 			{Path: "/tmp", Source: "/tmp", Access: policy.Write, Dir: true},
 			{Path: "/home/u/.ssh", Source: "/home/u/.ssh", Access: policy.Deny, Dir: true},
 			{Path: "/home/u/proj", Source: "/home/u/proj", Access: policy.Write, Dir: true},
@@ -53,11 +55,19 @@ func TestBwrapArgs(t *testing.T) {
 		Cwd:     "/work/x",
 		Command: []string{"sh", "-c", "echo 'hi'"},
 	}
-	args := BwrapArgs(p)
+	args, err := BwrapArgs(p, Options{Self: "/opt/sbrt", StatusFD: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
 	golden(t, "bwrap.golden", FormatCommand("bwrap", args)+"\n")
 
-	if args[len(args)-4] != "--" {
-		t.Errorf("command must follow --: %v", args[len(args)-6:])
+	tail := args[len(args)-7:]
+	want := []string{"--", InnerPath, "__inner", "--", "sh", "-c", "echo 'hi'"}
+	for i := range want {
+		if tail[i] != want[i] {
+			t.Errorf("command must follow __inner --: %v", tail)
+			break
+		}
 	}
 	idx := func(s string) int {
 		for i, a := range args {
@@ -69,6 +79,20 @@ func TestBwrapArgs(t *testing.T) {
 	}
 	if !(idx("/") < idx("/proc") && idx("/proc") < idx("/tmp")) {
 		t.Error("/ must be mounted before /proc, and /proc before the user's /tmp")
+	}
+}
+
+func TestBwrapArgsReservedDir(t *testing.T) {
+	p := &policy.Policy{
+		Rules: []policy.Rule{{Path: "/", Source: "/", Access: policy.Read, Dir: true, Origin: "f:1"}},
+		Cwd:   "/",
+	}
+	if _, err := BwrapArgs(p, Options{Self: "/opt/sbrt"}); err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Errorf("got %v", err)
+	}
+	p.Rules = append(p.Rules, policy.Rule{Path: "/run", Source: "/run", Access: policy.Deny, Dir: true})
+	if _, err := BwrapArgs(p, Options{Self: "/opt/sbrt"}); err != nil {
+		t.Errorf("a denied /run is a tmpfs and is fine: %v", err)
 	}
 }
 

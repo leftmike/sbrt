@@ -274,3 +274,7 @@ func parsePatterns(entries []config.Entry) ([]HostPattern, error) {
 	}
 	return pats, nil
 }
+
+func (p *Policy) Covering(path string) *Rule {
+	return nearest(p.Rules, path)
+}

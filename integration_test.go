@@ -1,0 +1,243 @@
+//go:build linux
+
+package main
+
+import (
+	"bufio"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+var sbrtBin string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "sbrt-bin-")
+	if err != nil {
+		panic(err)
+	}
+	sbrtBin = filepath.Join(dir, "sbrt")
+	if out, err := exec.Command("go", "build", "-o", sbrtBin, ".").CombinedOutput(); err != nil {
+		os.Stderr.Write(out)
+		panic(err)
+	}
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+type sandboxEnv struct {
+	home, proj string
+	env        []string
+}
+
+func newSandboxEnv(t *testing.T) *sandboxEnv {
+	t.Helper()
+	if _, err := exec.LookPath("bwrap"); err != nil {
+		t.Skip("bwrap not installed")
+	}
+	if err := exec.Command("bwrap", "--unshare-all", "--ro-bind", "/", "/", "true").Run(); err != nil {
+		t.Skipf("bwrap can't create namespaces here: %v", err)
+	}
+
+	root := t.TempDir()
+	se := &sandboxEnv{
+		home: filepath.Join(root, "home"),
+		proj: filepath.Join(root, "home", "proj"),
+	}
+	se.env = []string{"HOME=" + se.home, "PATH=" + os.Getenv("PATH"), "HOSTONLY=h", "PASSME=p"}
+	for path, content := range map[string]string{
+		"notes":               "notes",
+		".ssh/id_ed25519":     "key",
+		"secrets/public.pem":  "pub",
+		"secrets/private.pem": "priv",
+		"proj/.env":           "TOKEN=x",
+		"proj/.git/hooks/pre": "hook",
+		"proj/src/main.go":    "package main",
+		"outside/file":        "outside",
+	} {
+		se.write(t, filepath.Join(se.home, path), content)
+	}
+	if out, err := se.sbrt("init"); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	return se
+}
+
+func (se *sandboxEnv) write(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (se *sandboxEnv) command(args ...string) *exec.Cmd {
+	cmd := exec.Command(sbrtBin, args...)
+	cmd.Dir = se.proj
+	cmd.Env = se.env
+	return cmd
+}
+
+func (se *sandboxEnv) sbrt(args ...string) (string, error) {
+	out, err := se.command(args...).CombinedOutput()
+	return string(out), err
+}
+
+func exitCode(err error) int {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode()
+	}
+	if err != nil {
+		return -1
+	}
+	return 0
+}
+
+func (se *sandboxEnv) sh(t *testing.T, script string, flags ...string) (string, int) {
+	t.Helper()
+	args := append(flags, "--", "sh", "-c", script)
+	out, err := se.sbrt(args...)
+	return out, exitCode(err)
+}
+
+func TestSandboxFilesystem(t *testing.T) {
+	se := newSandboxEnv(t)
+	se.write(t, filepath.Join(se.home, ".sbrt", "extra.hcl"),
+		`read = ["~/secrets/public.pem", ".git/hooks"]
+deny = ["~/secrets", ".env"]`)
+	flags := []string{"-c", filepath.Join(se.home, ".sbrt", "extra.hcl")}
+
+	cases := []struct {
+		name, script, want string
+	}{
+		{"home is readable", "cat ~/notes", "notes"},
+		{"home is read-only", "touch ~/new 2>&1", "Read-only file system"},
+		{"project is writable", "echo hi > out && cat out", "hi"},
+		{"denied dir is empty", "ls -A ~/.ssh | wc -l", "0"},
+		{"denied dir is read-only", "touch ~/.ssh/x 2>&1", "Read-only file system"},
+		{"denied file can't be read", "cat .env 2>&1", "Permission denied"},
+		{"grant inside a denied dir is visible", "cat ~/secrets/public.pem", "pub"},
+		{"rest of the denied dir is hidden", "cat ~/secrets/private.pem 2>&1", "No such file"},
+		{"read-only carve-out in a write grant", "touch .git/hooks/x 2>&1", "Read-only file system"},
+		{"rest of the write grant stays writable", "touch src/new && echo ok", "ok"},
+		{"global config dir is masked", "ls -A ~/.sbrt | wc -l", "0"},
+		{"private /tmp", "touch /tmp/x && ls /tmp", "x"},
+		{"paths outside grants are invisible", "ls /root 2>&1; ls /var 2>&1", "No such file"},
+		{"only loopback", "tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' '", "lo"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out, code := se.sh(t, c.script, flags...)
+			if !strings.Contains(out, c.want) {
+				t.Errorf("exit %d, output:\n%s\nwant substring %q", code, out, c.want)
+			}
+		})
+	}
+
+	if _, err := os.Stat(filepath.Join(se.proj, "out")); err != nil {
+		t.Errorf("write to the project should reach the host: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(se.home, "new")); err == nil {
+		t.Error("write to the read-only home reached the host")
+	}
+}
+
+func TestSandboxUngrantedHomeAndCwd(t *testing.T) {
+	se := newSandboxEnv(t)
+	if err := os.Remove(filepath.Join(se.home, ".sbrt", "sbrt.hcl")); err != nil {
+		t.Fatal(err)
+	}
+	var flags []string
+	for _, p := range []string{"/usr", "/bin", "/lib", "/lib64"} {
+		if _, err := os.Stat(p); err == nil {
+			flags = append(flags, "-r", p)
+		}
+	}
+	flags = append(flags, "-e", "PATH")
+	out, code := se.sh(t, `pwd; ls -A | wc -l; touch x 2>&1; ls -A ~ | wc -l`, flags...)
+	for _, want := range []string{se.proj, "0", "Read-only file system"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("exit %d, missing %q in:\n%s", code, want, out)
+		}
+	}
+}
+
+func TestSandboxProjectConfigMasked(t *testing.T) {
+	se := newSandboxEnv(t)
+	se.write(t, filepath.Join(se.proj, "sbrt.hcl"), `env = ["CI=1"]`)
+	if out, err := se.sbrt("trust", "--yes"); err != nil {
+		t.Fatalf("trust: %v\n%s", err, out)
+	}
+	out, _ := se.sh(t, `echo "CI=$CI"; cat sbrt.hcl 2>&1; echo 'env = ["X=1"]' > sbrt.hcl 2>&1`)
+	for _, want := range []string{"CI=1", "Permission denied"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(se.proj, "sbrt.hcl")); string(b) != `env = ["CI=1"]` {
+		t.Errorf("the agent changed sbrt.hcl: %q", b)
+	}
+}
+
+func TestSandboxEnv(t *testing.T) {
+	se := newSandboxEnv(t)
+	out, _ := se.sh(t, `echo "P=$PASSME H=$HOSTONLY S=$SETME HOME=$HOME TMPDIR=$TMPDIR"`, "-e", "PASSME", "-e", "SETME=s")
+	want := "P=p H= S=s HOME=" + se.home + " TMPDIR=/tmp"
+	if !strings.Contains(out, want) {
+		t.Errorf("got %q, want %q", out, want)
+	}
+}
+
+func TestSandboxExitCodes(t *testing.T) {
+	se := newSandboxEnv(t)
+	cases := []struct {
+		script string
+		want   int
+	}{
+		{"exit 0", 0},
+		{"exit 7", 7},
+		{"kill -TERM $$", 128 + int(syscall.SIGTERM)},
+		{"kill -KILL $$", 128 + int(syscall.SIGKILL)},
+	}
+	for _, c := range cases {
+		if out, code := se.sh(t, c.script); code != c.want {
+			t.Errorf("%q: exit %d, want %d\n%s", c.script, code, c.want, out)
+		}
+	}
+	if out, err := se.sbrt("--", "no-such-command"); exitCode(err) != 127 {
+		t.Errorf("missing command: exit %d\n%s", exitCode(err), out)
+	}
+}
+
+func TestSandboxSignals(t *testing.T) {
+	se := newSandboxEnv(t)
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP} {
+		cmd := se.command("--", "sh", "-c", `trap 'echo got signal; exit 3' TERM HUP; echo ready; sleep 10 & wait`)
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		r := bufio.NewReader(stdout)
+		if line, err := r.ReadString('\n'); err != nil || line != "ready\n" {
+			t.Fatalf("%v: first line %q, %v", sig, line, err)
+		}
+		cmd.Process.Signal(sig)
+		rest, _ := io.ReadAll(r)
+		err = cmd.Wait()
+		if exitCode(err) != 3 || !strings.Contains(string(rest), "got signal") {
+			t.Errorf("%v: exit %d, output %q", sig, exitCode(err), rest)
+		}
+	}
+}

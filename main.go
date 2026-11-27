@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/leftmike/sbrt/config"
+	"github.com/leftmike/sbrt/inner"
 	"github.com/leftmike/sbrt/policy"
 	"github.com/leftmike/sbrt/sandbox"
 	"github.com/leftmike/sbrt/trust"
@@ -49,9 +51,14 @@ type app struct {
 	stderr  io.Writer
 	isTTY   func() bool
 	goos    string
+	self    string
+	sandbox func() (sandbox.Sandbox, error)
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "__inner" {
+		os.Exit(inner.Main(os.Args[2:]))
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sbrt: %v\n", err)
@@ -71,25 +78,25 @@ func main() {
 		stderr:  os.Stderr,
 		isTTY:   func() bool { return term.IsTerminal(int(os.Stdin.Fd())) },
 		goos:    runtime.GOOS,
+		sandbox: func() (sandbox.Sandbox, error) { return sandbox.New(os.Stdin, os.Stdout, os.Stderr) },
+	}
+	if self, err := os.Executable(); err == nil {
+		a.self = self
 	}
 	os.Exit(a.main(os.Args[1:]))
 }
 
 func (a *app) main(args []string) int {
 	var err error
-	if len(args) > 0 {
-		switch args[0] {
-		case "init":
-			err = a.cmdInit(args[1:])
-		case "trust":
-			err = a.cmdTrust(args[1:])
-		case "untrust":
-			err = a.cmdUntrust(args[1:])
-		default:
-			err = a.cmdRun(args)
-		}
+	code := 0
+	if len(args) > 0 && args[0] == "init" {
+		err = a.cmdInit(args[1:])
+	} else if len(args) > 0 && args[0] == "trust" {
+		err = a.cmdTrust(args[1:])
+	} else if len(args) > 0 && args[0] == "untrust" {
+		err = a.cmdUntrust(args[1:])
 	} else {
-		err = a.cmdRun(args)
+		code, err = a.cmdRun(args)
 	}
 	if errors.Is(err, flag.ErrHelp) {
 		return 0
@@ -98,7 +105,7 @@ func (a *app) main(args []string) int {
 		fmt.Fprintf(a.stderr, "sbrt: %v\n", err)
 		return exitSetup
 	}
-	return 0
+	return code
 }
 
 func (a *app) flagSet(name string) *flag.FlagSet {
@@ -145,7 +152,7 @@ func (a *app) abs(path string) string {
 	return filepath.Clean(path)
 }
 
-func (a *app) cmdRun(args []string) error {
+func (a *app) cmdRun(args []string) (int, error) {
 	set := a.flagSet("sbrt")
 	flags := &config.Config{}
 	for _, f := range []struct {
@@ -169,12 +176,12 @@ func (a *app) cmdRun(args []string) error {
 	dryRun := set.Bool("dry-run", false, "")
 	verbose := set.Bool("v", false, "")
 	if err := set.Parse(args); err != nil {
-		return err
+		return 0, err
 	}
 	command := set.Args()
 	if len(command) == 0 && !*dryRun {
 		set.Usage()
-		return errors.New("no command given")
+		return 0, errors.New("no command given")
 	}
 
 	cfg := &config.Config{}
@@ -184,7 +191,7 @@ func (a *app) cmdRun(args []string) error {
 	if exists(global) {
 		c, err := config.LoadFile(global)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		cfg.Merge(c)
 		loaded = true
@@ -195,7 +202,7 @@ func (a *app) cmdRun(args []string) error {
 		if exists(proj) {
 			c, err := a.loadProject(proj)
 			if err != nil {
-				return err
+				return 0, err
 			}
 			cfg.Merge(c)
 			loaded = true
@@ -205,14 +212,14 @@ func (a *app) cmdRun(args []string) error {
 	for _, path := range configs {
 		c, err := config.LoadFile(a.abs(path))
 		if err != nil {
-			return err
+			return 0, err
 		}
 		cfg.Merge(c)
 		loaded = true
 	}
 
 	if !loaded && len(flags.Read)+len(flags.Write) == 0 {
-		return fmt.Errorf("no config found at %s; run 'sbrt init'", global)
+		return 0, fmt.Errorf("no config found at %s; run 'sbrt init'", global)
 	}
 	cfg.Merge(flags)
 
@@ -224,12 +231,11 @@ func (a *app) cmdRun(args []string) error {
 		Command: command,
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	if *dryRun {
-		a.printPolicy(cfg, p, *verbose)
-		return nil
+		return 0, a.printPolicy(cfg, p, *verbose)
 	}
 	if *verbose {
 		for _, s := range p.Skipped {
@@ -239,7 +245,11 @@ func (a *app) cmdRun(args []string) error {
 			fmt.Fprintf(a.stderr, "sbrt: env not set on host: %s\n", strings.Join(p.EnvMissing, " "))
 		}
 	}
-	return errors.New("running commands is not implemented yet; use --dry-run")
+	sb, err := a.sandbox()
+	if err != nil {
+		return 0, err
+	}
+	return sb.Run(context.Background(), p, sandbox.ProxyEndpoint{})
 }
 
 func (a *app) loadProject(path string) (*config.Config, error) {
@@ -277,7 +287,7 @@ func (a *app) loadProject(path string) (*config.Config, error) {
 	return cfg, nil
 }
 
-func (a *app) printPolicy(cfg *config.Config, p *policy.Policy, verbose bool) {
+func (a *app) printPolicy(cfg *config.Config, p *policy.Policy, verbose bool) error {
 	w := a.stdout
 	fmt.Fprintln(w, "config files:")
 	if len(cfg.Files) == 0 {
@@ -332,7 +342,12 @@ func (a *app) printPolicy(cfg *config.Config, p *policy.Policy, verbose bool) {
 	}
 
 	fmt.Fprintln(w, "\nbwrap command:")
-	fmt.Fprintf(w, "  %s\n", sandbox.FormatCommand("bwrap", sandbox.BwrapArgs(p)))
+	args, err := sandbox.BwrapArgs(p, sandbox.Options{Self: a.self, StatusFD: 3})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "  %s\n", sandbox.FormatCommand("bwrap", args))
+	return nil
 }
 
 func (a *app) cmdInit(args []string) error {

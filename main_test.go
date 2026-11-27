@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/leftmike/sbrt/policy"
+	"github.com/leftmike/sbrt/sandbox"
 	"github.com/leftmike/sbrt/trust"
 )
 
@@ -34,6 +38,7 @@ func newTestApp(t *testing.T, tty bool, stdin string) *testApp {
 			stderr:  errOut,
 			isTTY:   func() bool { return tty },
 			goos:    "linux",
+			self:    "/opt/sbrt",
 		},
 		out:    out,
 		errOut: errOut,
@@ -92,10 +97,37 @@ func TestNoCommand(t *testing.T) {
 	}
 }
 
-func TestRunNotImplemented(t *testing.T) {
+type fakeSandbox struct {
+	policy *policy.Policy
+	code   int
+	err    error
+}
+
+func (f *fakeSandbox) Run(ctx context.Context, p *policy.Policy, px sandbox.ProxyEndpoint) (int, error) {
+	f.policy = p
+	return f.code, f.err
+}
+
+func TestRunUsesSandbox(t *testing.T) {
 	ta := newTestApp(t, false, "")
+	fake := &fakeSandbox{code: 7}
+	ta.sandbox = func() (sandbox.Sandbox, error) { return fake, nil }
+	if code := ta.main([]string{"-w", ".", "--", "make", "test"}); code != 7 {
+		t.Errorf("exit %d, want the command's 7", code)
+	}
+	if fake.policy == nil || len(fake.policy.Command) != 2 || fake.policy.Command[0] != "make" {
+		t.Errorf("policy: %+v", fake.policy)
+	}
+
+	fake.err = errors.New("boom")
 	if code := ta.main([]string{"-w", ".", "true"}); code != exitSetup {
-		t.Errorf("exit %d", code)
+		t.Errorf("sandbox error: exit %d", code)
+	}
+
+	ta.sandbox = func() (sandbox.Sandbox, error) { return nil, errors.New("bwrap not found") }
+	if code := ta.main([]string{"-w", ".", "true"}); code != exitSetup ||
+		!strings.Contains(ta.errOut.String(), "bwrap not found") {
+		t.Errorf("preflight error: exit %d: %s", code, ta.errOut)
 	}
 }
 

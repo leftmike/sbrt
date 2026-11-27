@@ -1,8 +1,10 @@
 bwrap \
     --unshare-all \
     --die-with-parent \
+    --as-pid-1 \
     --cap-drop ALL \
     --clearenv \
+    --json-status-fd 3 \
     --setenv HOME '…' \
     --setenv PATH '…' \
     --setenv SECRET '…' \
@@ -11,6 +13,7 @@ bwrap \
     --dev /dev \
     --tmpfs /tmp \
     --ro-bind /usr/lib /lib \
+    --tmpfs /run \
     --bind /tmp /tmp \
     --tmpfs /work/x \
     --ro-bind /home/u /home/u \
@@ -20,8 +23,10 @@ bwrap \
     --ro-bind /home/u/.ssh/known_hosts /home/u/.ssh/known_hosts \
     --tmpfs /home/u/.sbrt \
     --ro-bind /dev/null /home/u/proj/sbrt.hcl \
+    --ro-bind /opt/sbrt /run/sbrt/sbrt \
     --remount-ro /work/x \
+    --remount-ro /run \
     --remount-ro /home/u/.ssh \
     --remount-ro /home/u/.sbrt \
     --chdir /work/x \
-    -- sh -c 'echo '\''hi'\'''
+    -- /run/sbrt/sbrt __inner -- sh -c 'echo '\''hi'\'''
