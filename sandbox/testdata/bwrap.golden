@@ -1,0 +1,27 @@
+bwrap \
+    --unshare-all \
+    --die-with-parent \
+    --cap-drop ALL \
+    --clearenv \
+    --setenv HOME '…' \
+    --setenv PATH '…' \
+    --setenv SECRET '…' \
+    --ro-bind / / \
+    --proc /proc \
+    --dev /dev \
+    --tmpfs /tmp \
+    --ro-bind /usr/lib /lib \
+    --bind /tmp /tmp \
+    --tmpfs /work/x \
+    --ro-bind /home/u /home/u \
+    --tmpfs /home/u/.ssh \
+    --bind /home/u/proj /home/u/proj \
+    --ro-bind /dev/null /home/u/proj/.env \
+    --ro-bind /home/u/.ssh/known_hosts /home/u/.ssh/known_hosts \
+    --tmpfs /home/u/.sbrt \
+    --ro-bind /dev/null /home/u/proj/sbrt.hcl \
+    --remount-ro /work/x \
+    --remount-ro /home/u/.ssh \
+    --remount-ro /home/u/.sbrt \
+    --chdir /work/x \
+    -- sh -c 'echo '\''hi'\'''

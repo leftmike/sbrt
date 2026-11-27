@@ -1,0 +1,276 @@
+package policy
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/leftmike/sbrt/config"
+)
+
+type Access int
+
+const (
+	Deny Access = iota
+	Read
+	Write
+)
+
+func (a Access) String() string {
+	switch a {
+	case Deny:
+		return "deny"
+	case Read:
+		return "read"
+	case Write:
+		return "write"
+	}
+	return fmt.Sprintf("Access(%d)", int(a))
+}
+
+type Rule struct {
+	Path   string
+	Source string
+	Access Access
+	Dir    bool
+	Origin string
+}
+
+type Skip struct {
+	Path   string
+	Origin string
+	Reason string
+}
+
+type Policy struct {
+	Rules        []Rule
+	Placeholders []string
+	Masks        []Rule
+	Skipped      []Skip
+	Allow        []HostPattern
+	Deny         []HostPattern
+	Env          []string
+	EnvMissing   []string
+	Home         string
+	Cwd          string
+	Command      []string
+}
+
+type Input struct {
+	Config  *config.Config
+	Home    string
+	Cwd     string
+	Environ []string
+	Command []string
+}
+
+func Resolve(in Input) (*Policy, error) {
+	p := &Policy{
+		Home:    filepath.Clean(in.Home),
+		Cwd:     filepath.Clean(in.Cwd),
+		Command: in.Command,
+	}
+	cfg := in.Config
+
+	if err := p.resolvePaths(cfg); err != nil {
+		return nil, err
+	}
+	p.resolvePlaceholders()
+	p.resolveMasks(cfg)
+
+	var err error
+	if p.Allow, err = parsePatterns(cfg.Allow); err != nil {
+		return nil, err
+	}
+	if p.Deny, err = parsePatterns(cfg.DenyNet); err != nil {
+		return nil, err
+	}
+	if p.Env, p.EnvMissing, err = ResolveEnv(cfg.Env, in.Environ, p.Home); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func ExpandPath(path, home, cwd string) (string, error) {
+	switch {
+	case path == "":
+		return "", errors.New("empty path")
+	case path == "~":
+		return filepath.Clean(home), nil
+	case strings.HasPrefix(path, "~/"):
+		return filepath.Join(home, path[2:]), nil
+	case strings.HasPrefix(path, "~"):
+		return "", fmt.Errorf("%q: only ~ and ~/ are supported", path)
+	case filepath.IsAbs(path):
+		return filepath.Clean(path), nil
+	}
+	return filepath.Join(cwd, path), nil
+}
+
+func (p *Policy) resolvePaths(cfg *config.Config) error {
+	byPath := map[string]Rule{}
+	add := func(entries []config.Entry, a Access) error {
+		for _, e := range entries {
+			path, err := ExpandPath(e.Value, p.Home, p.Cwd)
+			if err != nil {
+				return fmt.Errorf("%s: %w", e.Origin, err)
+			}
+			if r, ok := byPath[path]; ok && r.Access <= a {
+				continue
+			}
+			byPath[path] = Rule{Path: path, Access: a, Origin: e.Origin}
+		}
+		return nil
+	}
+	if err := add(cfg.Write, Write); err != nil {
+		return err
+	}
+	if err := add(cfg.Read, Read); err != nil {
+		return err
+	}
+	if err := add(cfg.Deny, Deny); err != nil {
+		return err
+	}
+
+	var rules []Rule
+	for _, r := range byPath {
+		src, err := filepath.EvalSymlinks(r.Path)
+		if err != nil {
+			p.Skipped = append(p.Skipped, Skip{r.Path, r.Origin, skipReason(err)})
+			continue
+		}
+		fi, err := os.Stat(src)
+		if err != nil {
+			p.Skipped = append(p.Skipped, Skip{r.Path, r.Origin, skipReason(err)})
+			continue
+		}
+		r.Source = src
+		r.Dir = fi.IsDir()
+		rules = append(rules, r)
+	}
+	sortRules(rules)
+
+	for _, r := range rules {
+		if r.Access == Deny {
+			if n := nearest(p.Rules, r.Path); n == nil || n.Access == Deny {
+				p.Skipped = append(p.Skipped, Skip{r.Path, r.Origin, "not inside a grant"})
+				continue
+			}
+		}
+		p.Rules = append(p.Rules, r)
+	}
+	sort.Slice(p.Skipped, func(i, j int) bool { return p.Skipped[i].Path < p.Skipped[j].Path })
+	return nil
+}
+
+func skipReason(err error) string {
+	if errors.Is(err, fs.ErrNotExist) {
+		return "missing"
+	}
+	if errors.Is(err, fs.ErrPermission) {
+		return "permission denied"
+	}
+	return err.Error()
+}
+
+func depth(path string) int {
+	if path == "/" {
+		return 0
+	}
+	return strings.Count(path, "/")
+}
+
+func sortRules(rules []Rule) {
+	sort.Slice(rules, func(i, j int) bool {
+		di, dj := depth(rules[i].Path), depth(rules[j].Path)
+		if di != dj {
+			return di < dj
+		}
+		return rules[i].Path < rules[j].Path
+	})
+}
+
+func covers(ancestor, path string) bool {
+	return ancestor == path || ancestor == "/" || strings.HasPrefix(path, ancestor+"/")
+}
+
+func nearest(rules []Rule, path string) *Rule {
+	var best *Rule
+	for i := range rules {
+		if covers(rules[i].Path, path) && (best == nil || len(rules[i].Path) > len(best.Path)) {
+			best = &rules[i]
+		}
+	}
+	return best
+}
+
+func (p *Policy) present(path string) bool {
+	n := nearest(p.Rules, path)
+	if n == nil {
+		return false
+	}
+	if n.Access == Deny {
+		return n.Path == path && n.Dir
+	}
+	fi, err := os.Stat(path)
+	return err == nil && fi.IsDir()
+}
+
+func (p *Policy) resolvePlaceholders() {
+	for _, path := range []string{p.Home, p.Cwd} {
+		if p.present(path) {
+			continue
+		}
+		if len(p.Placeholders) > 0 && p.Placeholders[0] == path {
+			continue
+		}
+		p.Placeholders = append(p.Placeholders, path)
+	}
+}
+
+func (p *Policy) resolveMasks(cfg *config.Config) {
+	candidates := append([]string{config.Dir(p.Home)}, cfg.Files...)
+	seen := map[string]bool{}
+	for _, path := range candidates {
+		path = filepath.Clean(path)
+		if seen[path] {
+			continue
+		}
+		seen[path] = true
+		fi, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		if n := nearest(p.Rules, path); n == nil || n.Access == Deny {
+			continue
+		}
+		p.Masks = append(p.Masks, Rule{Path: path, Access: Deny, Dir: fi.IsDir(), Origin: "sbrt"})
+	}
+	sortRules(p.Masks)
+
+	var kept []Rule
+	for _, m := range p.Masks {
+		if n := nearest(kept, m.Path); n != nil && n.Dir {
+			continue
+		}
+		kept = append(kept, m)
+	}
+	p.Masks = kept
+}
+
+func parsePatterns(entries []config.Entry) ([]HostPattern, error) {
+	var pats []HostPattern
+	for _, e := range entries {
+		hp, err := ParseHostPattern(e.Value)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", e.Origin, err)
+		}
+		hp.Origin = e.Origin
+		pats = append(pats, hp)
+	}
+	return pats, nil
+}
