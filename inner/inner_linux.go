@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -63,9 +64,12 @@ flags:
 		return 125
 	}
 	path, err := exec.LookPath(args[0])
-	if err != nil {
+	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
 		fmt.Fprintf(os.Stderr, "sbrt: %s: command not found\n", args[0])
 		return 127
+	} else if err != nil {
+		fmt.Fprintf(os.Stderr, "sbrt: %s: %v\n", args[0], errors.Unwrap(err))
+		return 126
 	}
 
 	sigs := make(chan os.Signal, 8)
