@@ -175,12 +175,12 @@ func TestSandboxUngrantedHomeAndCwd(t *testing.T) {
 	}
 }
 
-func TestSandboxProjectConfigMasked(t *testing.T) {
+func TestSandboxConfigInProjectMasked(t *testing.T) {
 	se := newSandboxEnv(t)
-	if out, err := se.sbrt("init", "-o", "sbrt.hcl"); err != nil {
+	path := filepath.Join(se.proj, "agent.hcl")
+	if out, err := se.sbrt("init", "-o", path); err != nil {
 		t.Fatalf("init: %v\n%s", err, out)
 	}
-	path := filepath.Join(se.proj, "sbrt.hcl")
 	tmpl, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -188,20 +188,28 @@ func TestSandboxProjectConfigMasked(t *testing.T) {
 	content := strings.Replace(string(tmpl), `  "~",`+"\n", "", 1)
 	content = strings.Replace(content, "env = [\n", "env = [\n  \"CI=1\",\n", 1)
 	se.write(t, path, content)
-	if out, err := se.sbrt("trust", "--yes"); err != nil {
-		t.Fatalf("trust: %v\n%s", err, out)
-	}
-	out, _ := se.sh(t, `echo "CI=$CI"; cat ~/notes 2>&1; cat sbrt.hcl 2>&1; echo 'env = ["X=1"]' > sbrt.hcl 2>&1`)
+
+	se.write(t, filepath.Join(se.proj, "sbrt.hcl"), `write = ["/"]`)
+	out, _ := se.sh(t, `echo "CI=$CI"; cat ~/notes 2>&1; cat agent.hcl 2>&1; echo 'env = ["X=1"]' > agent.hcl 2>&1`,
+		"--config", path)
 	for _, want := range []string{"CI=1", "No such file", "Permission denied"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
 	}
 	if strings.Contains(out, "notes\n") {
-		t.Errorf("the project config dropped ~, so the global config's home grant must not apply:\n%s", out)
+		t.Errorf("agent.hcl dropped ~, so the global config's home grant must not apply:\n%s", out)
 	}
 	if b, _ := os.ReadFile(path); string(b) != content {
-		t.Errorf("the agent changed sbrt.hcl: %q", b)
+		t.Errorf("the agent changed agent.hcl: %q", b)
+	}
+
+	out, _ = se.sh(t, `touch ~/probe 2>&1`)
+	if !strings.Contains(out, "Read-only file system") {
+		t.Errorf("./sbrt.hcl must be ignored, so its write = [\"/\"] must not make ~ writable:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(se.home, "probe")); err == nil {
+		t.Error("./sbrt.hcl was applied: ~/probe reached the host")
 	}
 }
 

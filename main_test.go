@@ -10,7 +10,6 @@ import (
 
 	"github.com/leftmike/sbrt/policy"
 	"github.com/leftmike/sbrt/sandbox"
-	"github.com/leftmike/sbrt/trust"
 )
 
 type testApp struct {
@@ -19,7 +18,7 @@ type testApp struct {
 	proj        string
 }
 
-func newTestApp(t *testing.T, tty bool, stdin string) *testApp {
+func newTestApp(t *testing.T) *testApp {
 	t.Helper()
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
@@ -33,10 +32,8 @@ func newTestApp(t *testing.T, tty bool, stdin string) *testApp {
 			home:    home,
 			cwd:     proj,
 			environ: []string{"PATH=/bin", "SECRET=s"},
-			stdin:   strings.NewReader(stdin),
 			stdout:  out,
 			stderr:  errOut,
-			isTTY:   func() bool { return tty },
 			goos:    "linux",
 			self:    "/opt/sbrt",
 		},
@@ -57,7 +54,7 @@ func (ta *testApp) write(t *testing.T, path, content string) {
 }
 
 func TestNoConfig(t *testing.T) {
-	ta := newTestApp(t, false, "")
+	ta := newTestApp(t)
 	if code := ta.main([]string{"--dry-run", "--", "true"}); code != exitSetup {
 		t.Errorf("exit %d", code)
 	}
@@ -68,7 +65,7 @@ func TestNoConfig(t *testing.T) {
 }
 
 func TestFlagsOnly(t *testing.T) {
-	ta := newTestApp(t, false, "")
+	ta := newTestApp(t)
 	code := ta.main([]string{"--dry-run", "-w", ".", "-e", "PATH", "-e", "CI=1", "-a", "example.com:443", "--", "true"})
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, ta.errOut)
@@ -88,7 +85,7 @@ func TestFlagsOnly(t *testing.T) {
 }
 
 func TestNoCommand(t *testing.T) {
-	ta := newTestApp(t, false, "")
+	ta := newTestApp(t)
 	if code := ta.main([]string{"-w", "."}); code != exitSetup {
 		t.Errorf("exit %d", code)
 	}
@@ -109,7 +106,7 @@ func (f *fakeSandbox) Run(ctx context.Context, p *policy.Policy, ro sandbox.RunO
 }
 
 func TestRunUsesSandbox(t *testing.T) {
-	ta := newTestApp(t, false, "")
+	ta := newTestApp(t)
 	fake := &fakeSandbox{code: 7}
 	ta.sandbox = func() (sandbox.Sandbox, error) { return fake, nil }
 	if code := ta.main([]string{"-w", ".", "--", "make", "test"}); code != 7 {
@@ -132,7 +129,7 @@ func TestRunUsesSandbox(t *testing.T) {
 }
 
 func TestInit(t *testing.T) {
-	ta := newTestApp(t, false, "")
+	ta := newTestApp(t)
 	if code := ta.main([]string{"init"}); code != 0 {
 		t.Fatalf("exit %d: %s", code, ta.errOut)
 	}
@@ -169,130 +166,8 @@ func TestInit(t *testing.T) {
 	}
 }
 
-func TestProjectTrust(t *testing.T) {
-	projFile := func(ta *testApp) string { return filepath.Join(ta.proj, "sbrt.hcl") }
-
-	t.Run("no tty is an error", func(t *testing.T) {
-		ta := newTestApp(t, false, "")
-		ta.write(t, projFile(ta), `write = ["."]`)
-		if code := ta.main([]string{"--dry-run"}); code != exitSetup {
-			t.Errorf("exit %d", code)
-		}
-		if !strings.Contains(ta.errOut.String(), "sbrt trust") {
-			t.Errorf("stderr: %s", ta.errOut)
-		}
-	})
-
-	t.Run("decline runs nothing", func(t *testing.T) {
-		ta := newTestApp(t, true, "n\n")
-		ta.write(t, projFile(ta), "write = [\".\"]\nread = [\"/etc\"]\n")
-		if code := ta.main([]string{"--dry-run"}); code != exitSetup {
-			t.Errorf("exit %d", code)
-		}
-		if ta.out.Len() != 0 {
-			t.Errorf("nothing should be printed to stdout: %s", ta.out)
-		}
-		if !strings.Contains(ta.errOut.String(), "! read  /etc") {
-			t.Errorf("summary missing: %s", ta.errOut)
-		}
-	})
-
-	t.Run("accept, then reuse, then change", func(t *testing.T) {
-		ta := newTestApp(t, true, "y\n")
-		ta.write(t, projFile(ta), `write = ["."]`)
-		if code := ta.main([]string{"--dry-run"}); code != 0 {
-			t.Fatalf("exit %d: %s", code, ta.errOut)
-		}
-		if !strings.Contains(ta.out.String(), "mask   "+projFile(ta)) {
-			t.Errorf("project file should be masked:\n%s", ta.out)
-		}
-
-		ta.errOut.Reset()
-		ta.stdin = strings.NewReader("")
-		ta.isTTY = func() bool { return false }
-		if code := ta.main([]string{"--dry-run"}); code != 0 {
-			t.Fatalf("trusted file should load silently: exit %d: %s", code, ta.errOut)
-		}
-
-		ta.write(t, projFile(ta), "write = [\".\"]\nenv = [\"SECRET\"]\n")
-		if code := ta.main([]string{"--dry-run"}); code != exitSetup {
-			t.Errorf("changed file must be re-approved: exit %d", code)
-		}
-
-		ta.isTTY = func() bool { return true }
-		ta.stdin = strings.NewReader("n\n")
-		ta.errOut.Reset()
-		ta.main([]string{"--dry-run"})
-		if !strings.Contains(ta.errOut.String(), "has changed") ||
-			!strings.Contains(ta.errOut.String(), `  + env = ["SECRET"]`) {
-			t.Errorf("diff missing: %s", ta.errOut)
-		}
-	})
-
-	t.Run("--config skips it", func(t *testing.T) {
-		ta := newTestApp(t, false, "")
-		ta.write(t, projFile(ta), `write = ["."]`)
-		global := filepath.Join(ta.home, ".sbrt", "sbrt.hcl")
-		ta.write(t, global, `read = ["."]`)
-		if code := ta.main([]string{"--dry-run", "--config", global}); code != 0 {
-			t.Fatalf("exit %d: %s", code, ta.errOut)
-		}
-		if !strings.Contains(ta.out.String(), "config file: "+global) {
-			t.Errorf("out:\n%s", ta.out)
-		}
-	})
-
-	t.Run("invalid file fails before prompting", func(t *testing.T) {
-		ta := newTestApp(t, true, "y\n")
-		ta.write(t, projFile(ta), `bogus = 1`)
-		if code := ta.main([]string{"--dry-run"}); code != exitSetup {
-			t.Errorf("exit %d", code)
-		}
-		if strings.Contains(ta.errOut.String(), "[y/N]") {
-			t.Errorf("should not prompt: %s", ta.errOut)
-		}
-	})
-}
-
-func TestTrustCommands(t *testing.T) {
-	ta := newTestApp(t, false, "")
-	path := filepath.Join(ta.proj, "sbrt.hcl")
-	ta.write(t, path, `write = ["."]`)
-
-	if code := ta.main([]string{"trust"}); code != exitSetup {
-		t.Errorf("trust without tty or --yes: exit %d", code)
-	}
-	if code := ta.main([]string{"trust", "--yes"}); code != 0 {
-		t.Fatalf("trust --yes: exit %d: %s", code, ta.errOut)
-	}
-	store, err := trust.Load(ta.trustPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st, _ := store.Check(path, []byte(`write = ["."]`)); st != trust.Trusted {
-		t.Errorf("status %v", st)
-	}
-	if code := ta.main([]string{"trust", "--yes", "sbrt.hcl"}); code != 0 ||
-		!strings.Contains(ta.out.String(), "already trusted") {
-		t.Errorf("second trust: exit %d: %s", code, ta.out)
-	}
-	if code := ta.main([]string{"--dry-run"}); code != 0 {
-		t.Errorf("run after trust: exit %d: %s", code, ta.errOut)
-	}
-
-	if code := ta.main([]string{"untrust"}); code != 0 {
-		t.Errorf("untrust: exit %d: %s", code, ta.errOut)
-	}
-	if code := ta.main([]string{"untrust"}); code != exitSetup {
-		t.Errorf("second untrust should fail: exit %d", code)
-	}
-	if code := ta.main([]string{"--dry-run"}); code != exitSetup {
-		t.Errorf("run after untrust should need approval: exit %d", code)
-	}
-}
-
 func TestConfigSelection(t *testing.T) {
-	ta := newTestApp(t, true, "y\n")
+	ta := newTestApp(t)
 	global := filepath.Join(ta.home, ".sbrt", "sbrt.hcl")
 	proj := filepath.Join(ta.proj, "sbrt.hcl")
 	extra := filepath.Join(ta.home, "extra.hcl")
@@ -317,18 +192,17 @@ env = ["CI=extra"]`)
 		t.Errorf("global only:\n%s", out)
 	}
 
-	ta.write(t, proj, `write = ["."]`)
+	ta.write(t, proj, `write = ["/"]`)
 	out = dry()
-	if !strings.Contains(out, "config file: "+proj) || strings.Contains(out, "read   "+ta.home) ||
-		strings.Contains(out, "CI") {
-		t.Errorf("the project file must replace the global one, not add to it:\n%s", out)
+	if !strings.Contains(out, "config file: "+global) || strings.Contains(out, proj) {
+		t.Errorf("./sbrt.hcl must be ignored:\n%s", out)
 	}
 
 	ta.write(t, filepath.Join(ta.proj, "out", "x"), "")
 	out = dry("-c", extra, "-w", "out", "-e", "CI=flag")
 	if !strings.Contains(out, "config file: "+extra) || !strings.Contains(out, "read   "+ta.proj) ||
 		!strings.Contains(out, "write  "+filepath.Join(ta.proj, "out")) || strings.Contains(out, global) {
-		t.Errorf("--config replaces both, flags add on top:\n%s", out)
+		t.Errorf("--config replaces the global file, flags add on top:\n%s", out)
 	}
 
 	if code := ta.main([]string{"--dry-run", "-c", extra, "-c", global}); code != exitSetup ||
@@ -344,7 +218,7 @@ env = ["CI=extra"]`)
 }
 
 func TestEnvFlagBeatsFile(t *testing.T) {
-	ta := newTestApp(t, false, "")
+	ta := newTestApp(t)
 	ta.write(t, filepath.Join(ta.home, ".sbrt", "sbrt.hcl"), `write = ["."]
 env = ["CI=file"]`)
 	fake := &fakeSandbox{}

@@ -12,15 +12,12 @@ import (
 	"runtime"
 	"strings"
 
-	"golang.org/x/term"
-
 	"github.com/leftmike/sbrt/config"
 	"github.com/leftmike/sbrt/inner"
 	"github.com/leftmike/sbrt/policy"
 	"github.com/leftmike/sbrt/proxy"
 	"github.com/leftmike/sbrt/sandbox"
 	"github.com/leftmike/sbrt/tracelog"
-	"github.com/leftmike/sbrt/trust"
 )
 
 const exitSetup = 125
@@ -28,8 +25,6 @@ const exitSetup = 125
 const usage = `Usage:
   sbrt [flags] [--] command [args...]   run command in the sandbox
   sbrt init [-o FILE] [--force]          write a starter config
-  sbrt trust [--yes] [FILE]              approve a project sbrt.hcl
-  sbrt untrust [FILE]                    remove an approval
 
 Run flags:
   -r, --read PATH          grant read access
@@ -38,7 +33,7 @@ Run flags:
   -e, --env NAME[=VALUE]   pass through or set an environment variable
   -a, --allow-net PATTERN  allow network access to HOST[:PORT]
   -x, --deny-net PATTERN   deny network access to HOST[:PORT]
-  -c, --config FILE        use this config file instead of ./sbrt.hcl or ~/.sbrt/sbrt.hcl
+  -c, --config FILE        use this config file instead of ~/.sbrt/sbrt.hcl
       --log-files FILE     log every path the command tries to use
       --log-procs FILE     log the processes the command forks, execs and signals
       --dry-run            print the resolved policy and bwrap command
@@ -49,10 +44,8 @@ type app struct {
 	home    string
 	cwd     string
 	environ []string
-	stdin   io.Reader
 	stdout  io.Writer
 	stderr  io.Writer
-	isTTY   func() bool
 	goos    string
 	self    string
 	sandbox func() (sandbox.Sandbox, error)
@@ -79,10 +72,8 @@ func main() {
 		home:    home,
 		cwd:     cwd,
 		environ: os.Environ(),
-		stdin:   os.Stdin,
 		stdout:  os.Stdout,
 		stderr:  os.Stderr,
-		isTTY:   func() bool { return term.IsTerminal(int(os.Stdin.Fd())) },
 		goos:    runtime.GOOS,
 		sandbox: func() (sandbox.Sandbox, error) { return sandbox.New(os.Stdin, os.Stdout, os.Stderr) },
 	}
@@ -97,10 +88,6 @@ func (a *app) main(args []string) int {
 	code := 0
 	if len(args) > 0 && args[0] == "init" {
 		err = a.cmdInit(args[1:])
-	} else if len(args) > 0 && args[0] == "trust" {
-		err = a.cmdTrust(args[1:])
-	} else if len(args) > 0 && args[0] == "untrust" {
-		err = a.cmdUntrust(args[1:])
 	} else {
 		code, err = a.cmdRun(args)
 	}
@@ -148,10 +135,6 @@ func (s *onceFlag) Set(v string) error {
 func exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
-}
-
-func (a *app) trustPath() string {
-	return filepath.Join(config.Dir(a.home), "trusted")
 }
 
 func (a *app) abs(path string) string {
@@ -318,51 +301,11 @@ func (a *app) loadConfig(explicit string) (*config.Config, error) {
 	if explicit != "" {
 		return config.LoadFile(a.abs(explicit))
 	}
-	proj := filepath.Join(a.cwd, config.FileName)
-	if exists(proj) {
-		return a.loadProject(proj)
-	}
 	global := config.GlobalPath(a.home)
 	if exists(global) {
 		return config.LoadFile(global)
 	}
 	return nil, nil
-}
-
-func (a *app) loadProject(path string) (*config.Config, error) {
-	key, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return nil, err
-	}
-	content, err := os.ReadFile(key)
-	if err != nil {
-		return nil, err
-	}
-	cfg, err := config.Parse(content, key)
-	if err != nil {
-		return nil, err
-	}
-	store, err := trust.Load(a.trustPath())
-	if err != nil {
-		return nil, err
-	}
-	status, old := store.Check(key, content)
-	if status == trust.Trusted {
-		return cfg, nil
-	}
-	if !a.isTTY() {
-		return nil, fmt.Errorf("%s is not trusted; run 'sbrt trust' to approve it, or use --config %s",
-			key, config.GlobalPath(a.home))
-	}
-	trust.Describe(a.stderr, key, status, old, content, cfg, a.home, filepath.Dir(key))
-	if !trust.Ask(a.stdin, a.stderr, "Trust ./"+config.FileName+"?") {
-		return nil, fmt.Errorf("%s was not trusted; nothing was run", key)
-	}
-	store.Approve(key, content)
-	if err := store.Save(); err != nil {
-		return nil, err
-	}
-	return cfg, nil
 }
 
 func (a *app) printPolicy(cfg *config.Config, p *policy.Policy, verbose bool) error {
@@ -473,89 +416,4 @@ func (a *app) cmdInit(args []string) error {
 	}
 	fmt.Fprintf(a.stdout, "wrote %s\n", path)
 	return nil
-}
-
-func (a *app) cmdTrust(args []string) error {
-	set := a.flagSet("sbrt trust")
-	yes := set.Bool("yes", false, "")
-	if err := set.Parse(args); err != nil {
-		return err
-	}
-	path, err := a.fileArg(set)
-	if err != nil {
-		return err
-	}
-	key, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return err
-	}
-	content, err := os.ReadFile(key)
-	if err != nil {
-		return err
-	}
-	cfg, err := config.Parse(content, key)
-	if err != nil {
-		return err
-	}
-	store, err := trust.Load(a.trustPath())
-	if err != nil {
-		return err
-	}
-	status, old := store.Check(key, content)
-	if status == trust.Trusted {
-		fmt.Fprintf(a.stdout, "%s is already trusted\n", key)
-		return nil
-	}
-	trust.Describe(a.stderr, key, status, old, content, cfg, a.home, filepath.Dir(key))
-	if !*yes {
-		if !a.isTTY() {
-			return errors.New("not a terminal; use --yes to approve without a prompt")
-		}
-		if !trust.Ask(a.stdin, a.stderr, "Trust "+key+"?") {
-			return fmt.Errorf("%s was not trusted", key)
-		}
-	}
-	store.Approve(key, content)
-	if err := store.Save(); err != nil {
-		return err
-	}
-	fmt.Fprintf(a.stdout, "trusted %s\n", key)
-	return nil
-}
-
-func (a *app) cmdUntrust(args []string) error {
-	set := a.flagSet("sbrt untrust")
-	if err := set.Parse(args); err != nil {
-		return err
-	}
-	path, err := a.fileArg(set)
-	if err != nil {
-		return err
-	}
-	key := path
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		key = resolved
-	}
-	store, err := trust.Load(a.trustPath())
-	if err != nil {
-		return err
-	}
-	if !store.Remove(key) {
-		return fmt.Errorf("%s is not trusted", key)
-	}
-	if err := store.Save(); err != nil {
-		return err
-	}
-	fmt.Fprintf(a.stdout, "untrusted %s\n", key)
-	return nil
-}
-
-func (a *app) fileArg(set *flag.FlagSet) (string, error) {
-	switch set.NArg() {
-	case 0:
-		return filepath.Join(a.cwd, config.FileName), nil
-	case 1:
-		return a.abs(set.Arg(0)), nil
-	}
-	return "", fmt.Errorf("unexpected argument %q", set.Arg(1))
 }
