@@ -92,7 +92,8 @@ func foreground(f *os.File) bool {
 
 func (b *bwrap) Run(ctx context.Context, p *policy.Policy, px ProxyEndpoint) (int, error) {
 	jobControl := foreground(b.stdio[0])
-	args, err := BwrapArgs(p, Options{Self: b.self, StatusFD: 3, SeccompFD: 4, JobControl: jobControl})
+	args, err := BwrapArgs(p, Options{Self: b.self, StatusFD: 3, SeccompFD: 4, JobControl: jobControl,
+		ProxySocket: px.Socket})
 	if err != nil {
 		return 0, err
 	}

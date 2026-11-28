@@ -3,6 +3,8 @@ package inner
 import (
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -22,12 +24,28 @@ const (
 
 func Main(args []string) int {
 	jobControl := false
-	if len(args) > 0 && args[0] == "--job-control" {
-		jobControl = true
-		args = args[1:]
+	proxySocket := ""
+flags:
+	for len(args) > 0 {
+		switch {
+		case args[0] == "--job-control":
+			jobControl = true
+			args = args[1:]
+		case args[0] == "--proxy" && len(args) > 1:
+			proxySocket = args[1]
+			args = args[2:]
+		case args[0] == "--":
+			args = args[1:]
+			break flags
+		default:
+			break flags
+		}
 	}
-	if len(args) > 0 && args[0] == "--" {
-		args = args[1:]
+	if proxySocket != "" {
+		if err := startBridge(proxySocket); err != nil {
+			fmt.Fprintf(os.Stderr, "sbrt: proxy bridge: %v\n", err)
+			return 125
+		}
 	}
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, "sbrt: no command given")
@@ -97,6 +115,45 @@ func Main(args []string) int {
 		}
 		return ws.ExitStatus()
 	}
+}
+
+func startBridge(socket string) error {
+	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", ProxyPort))
+	if err != nil {
+		return err
+	}
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go relay(c, socket)
+		}
+	}()
+	return nil
+}
+
+func relay(c net.Conn, socket string) {
+	u, err := net.Dial("unix", socket)
+	if err != nil {
+		c.Close()
+		return
+	}
+	done := make(chan struct{}, 2)
+	pipe := func(dst, src net.Conn) {
+		io.Copy(dst, src)
+		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+			cw.CloseWrite()
+		}
+		done <- struct{}{}
+	}
+	go pipe(u, c)
+	go pipe(c, u)
+	<-done
+	<-done
+	c.Close()
+	u.Close()
 }
 
 func relayStop(pgid int, stopped, resume *os.File) {

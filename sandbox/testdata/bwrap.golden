@@ -11,6 +11,13 @@ bwrap \
     --setenv HOME '…' \
     --setenv PATH '…' \
     --setenv SECRET '…' \
+    --setenv HTTP_PROXY '…' \
+    --setenv HTTPS_PROXY '…' \
+    --setenv http_proxy '…' \
+    --setenv https_proxy '…' \
+    --setenv NO_PROXY '…' \
+    --setenv no_proxy '…' \
+    --setenv NODE_USE_ENV_PROXY '…' \
     --ro-bind / / \
     --proc /proc \
     --dev /dev \
@@ -27,9 +34,10 @@ bwrap \
     --tmpfs /home/u/.sbrt \
     --ro-bind /dev/null /home/u/proj/sbrt.hcl \
     --ro-bind /opt/sbrt /run/sbrt/sbrt \
+    --bind /home/u/.sbrt/run/42/proxy.sock /run/sbrt/proxy.sock \
     --remount-ro /work/x \
     --remount-ro /run \
     --remount-ro /home/u/.ssh \
     --remount-ro /home/u/.sbrt \
     --chdir /work/x \
-    -- /run/sbrt/sbrt __inner -- sh -c 'echo '\''hi'\'''
+    -- /run/sbrt/sbrt __inner --proxy /run/sbrt/proxy.sock -- sh -c 'echo '\''hi'\'''

@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/leftmike/sbrt/inner"
 	"github.com/leftmike/sbrt/policy"
 )
 
@@ -15,10 +16,20 @@ const (
 )
 
 type Options struct {
-	Self       string
-	StatusFD   int
-	SeccompFD  int
-	JobControl bool
+	Self        string
+	StatusFD    int
+	SeccompFD   int
+	JobControl  bool
+	ProxySocket string
+}
+
+func ProxyEnv() []string {
+	url := fmt.Sprintf("http://127.0.0.1:%d", inner.ProxyPort)
+	noProxy := "localhost,127.0.0.1,::1"
+	return []string{
+		"HTTP_PROXY=" + url, "HTTPS_PROXY=" + url, "http_proxy=" + url, "https_proxy=" + url,
+		"NO_PROXY=" + noProxy, "no_proxy=" + noProxy, "NODE_USE_ENV_PROXY=1",
+	}
 }
 
 type mountOp struct {
@@ -47,7 +58,11 @@ func BwrapArgs(p *policy.Policy, opts Options) ([]string, error) {
 	if opts.SeccompFD > 0 {
 		args = append(args, "--seccomp", strconv.Itoa(opts.SeccompFD))
 	}
-	for _, kv := range p.Env {
+	env := p.Env
+	if opts.ProxySocket != "" {
+		env = append(append([]string{}, env...), ProxyEnv()...)
+	}
+	for _, kv := range env {
 		k, v, _ := strings.Cut(kv, "=")
 		args = append(args, "--setenv", k, v)
 	}
@@ -86,6 +101,9 @@ func BwrapArgs(p *policy.Policy, opts Options) ([]string, error) {
 		}
 	}
 	args = append(args, "--ro-bind", opts.Self, InnerPath)
+	if opts.ProxySocket != "" {
+		args = append(args, "--bind", opts.ProxySocket, inner.ProxySocket)
+	}
 	for _, path := range remount {
 		args = append(args, "--remount-ro", path)
 	}
@@ -93,6 +111,9 @@ func BwrapArgs(p *policy.Policy, opts Options) ([]string, error) {
 	args = append(args, "--chdir", p.Cwd, "--", InnerPath, "__inner")
 	if opts.JobControl {
 		args = append(args, "--job-control")
+	}
+	if opts.ProxySocket != "" {
+		args = append(args, "--proxy", inner.ProxySocket)
 	}
 	args = append(args, "--")
 	return append(args, p.Command...), nil

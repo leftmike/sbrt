@@ -55,14 +55,14 @@ func TestBwrapArgs(t *testing.T) {
 		Cwd:     "/work/x",
 		Command: []string{"sh", "-c", "echo 'hi'"},
 	}
-	args, err := BwrapArgs(p, Options{Self: "/opt/sbrt", StatusFD: 3, SeccompFD: 4})
+	args, err := BwrapArgs(p, Options{Self: "/opt/sbrt", StatusFD: 3, SeccompFD: 4, ProxySocket: "/home/u/.sbrt/run/42/proxy.sock"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	golden(t, "bwrap.golden", FormatCommand("bwrap", args)+"\n")
 
-	tail := args[len(args)-7:]
-	want := []string{"--", InnerPath, "__inner", "--", "sh", "-c", "echo 'hi'"}
+	tail := args[len(args)-9:]
+	want := []string{"--", InnerPath, "__inner", "--proxy", "/run/sbrt/proxy.sock", "--", "sh", "-c", "echo 'hi'"}
 	for i := range want {
 		if tail[i] != want[i] {
 			t.Errorf("command must follow __inner --: %v", tail)

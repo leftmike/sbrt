@@ -1,0 +1,329 @@
+package proxy
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/netip"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/leftmike/sbrt/policy"
+)
+
+type Proxy struct {
+	Allow    []policy.HostPattern
+	Deny     []policy.HostPattern
+	Log      io.Writer
+	Resolver func(ctx context.Context, host string) ([]netip.Addr, error)
+	Dial     func(ctx context.Context, network, addr string) (net.Conn, error)
+
+	mu      sync.Mutex
+	blocked map[string]int
+	server  *http.Server
+}
+
+type Decision struct {
+	Allowed bool
+	Reason  string
+	Addrs   []netip.Addr
+}
+
+type deniedError struct {
+	target string
+	reason string
+}
+
+func (e *deniedError) Error() string {
+	return fmt.Sprintf("sbrt: blocked %s (%s)", e.target, e.reason)
+}
+
+func (p *Proxy) resolve(ctx context.Context, host string) ([]netip.Addr, error) {
+	if p.Resolver != nil {
+		return p.Resolver(ctx, host)
+	}
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+func (p *Proxy) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	if p.Dial != nil {
+		return p.Dial(ctx, network, addr)
+	}
+	d := net.Dialer{Timeout: 30 * time.Second}
+	return d.DialContext(ctx, network, addr)
+}
+
+func (p *Proxy) ipAllowed(addr netip.Addr, port int) bool {
+	for _, a := range p.Allow {
+		if a.IsIP() && a.Match("", addr, port) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Proxy) Decide(ctx context.Context, host string, port int) Decision {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	none := netip.Addr{}
+
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		if ok, by := policy.Allowed(p.Allow, p.Deny, host, addr, port); !ok {
+			return Decision{Reason: denyReason(by)}
+		}
+		if Restricted(addr) && !p.ipAllowed(addr, port) {
+			return Decision{Reason: fmt.Sprintf("private address %s; allow it with an IP or CIDR entry", addr)}
+		}
+		return Decision{Allowed: true, Reason: "allowed", Addrs: []netip.Addr{addr}}
+	}
+
+	for i := range p.Deny {
+		if !p.Deny[i].IsIP() && p.Deny[i].Match(host, none, port) {
+			return Decision{Reason: denyReason(&p.Deny[i])}
+		}
+	}
+	var by *policy.HostPattern
+	for i := range p.Allow {
+		if !p.Allow[i].IsIP() && p.Allow[i].Match(host, none, port) {
+			by = &p.Allow[i]
+			break
+		}
+	}
+	if by == nil {
+		return Decision{Reason: "not in allow list"}
+	}
+
+	addrs, err := p.resolve(ctx, host)
+	if err != nil {
+		return Decision{Reason: fmt.Sprintf("lookup failed: %v", err)}
+	}
+	var ok []netip.Addr
+	reason := "no addresses"
+	for _, addr := range addrs {
+		addr = addr.Unmap()
+		if denied := matchIP(p.Deny, addr, port); denied != nil {
+			reason = fmt.Sprintf("%s resolves to %s, %s", host, addr, denyReason(denied))
+			continue
+		}
+		if Restricted(addr) && !p.ipAllowed(addr, port) {
+			reason = fmt.Sprintf("%s resolves to private address %s; allow it with an IP or CIDR entry", host, addr)
+			continue
+		}
+		ok = append(ok, addr)
+	}
+	if len(ok) == 0 {
+		return Decision{Reason: reason}
+	}
+	return Decision{Allowed: true, Reason: "allowed by " + by.Raw, Addrs: ok}
+}
+
+func matchIP(pats []policy.HostPattern, addr netip.Addr, port int) *policy.HostPattern {
+	for i := range pats {
+		if pats[i].IsIP() && pats[i].Match("", addr, port) {
+			return &pats[i]
+		}
+	}
+	return nil
+}
+
+func denyReason(by *policy.HostPattern) string {
+	if by == nil {
+		return "not in allow list"
+	}
+	return fmt.Sprintf("denied by %s (%s)", by.Raw, by.Origin)
+}
+
+func (p *Proxy) logf(format string, args ...any) {
+	if p.Log != nil {
+		fmt.Fprintf(p.Log, "sbrt: "+format+"\n", args...)
+	}
+}
+
+func (p *Proxy) connect(ctx context.Context, hostport string) (net.Conn, error) {
+	host, portStr, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return nil, &deniedError{hostport, "invalid host:port"}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, &deniedError{hostport, "invalid port"}
+	}
+
+	d := p.Decide(ctx, host, port)
+	if !d.Allowed {
+		p.mu.Lock()
+		if p.blocked == nil {
+			p.blocked = map[string]int{}
+		}
+		p.blocked[net.JoinHostPort(host, portStr)]++
+		p.mu.Unlock()
+		p.logf("deny %s (%s)", hostport, d.Reason)
+		return nil, &deniedError{hostport, d.Reason}
+	}
+
+	var lastErr error
+	for _, addr := range d.Addrs {
+		conn, err := p.dial(ctx, "tcp", netip.AddrPortFrom(addr, uint16(port)).String())
+		if err == nil {
+			p.logf("allow %s via %s (%s)", hostport, addr, d.Reason)
+			return conn, nil
+		}
+		lastErr = err
+	}
+	p.logf("allow %s, but connect failed: %v", hostport, lastErr)
+	return nil, lastErr
+}
+
+func (p *Proxy) Blocked() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	hosts := make([]string, 0, len(p.blocked))
+	for h := range p.blocked {
+		hosts = append(hosts, h)
+	}
+	sort.Slice(hosts, func(i, j int) bool {
+		ci, cj := p.blocked[hosts[i]], p.blocked[hosts[j]]
+		if ci != cj {
+			return ci > cj
+		}
+		return hosts[i] < hosts[j]
+	})
+	return hosts
+}
+
+func Summary(blocked []string, limit int) string {
+	if len(blocked) == 0 {
+		return ""
+	}
+	noun := "hosts"
+	if len(blocked) == 1 {
+		noun = "host"
+	}
+	shown := blocked
+	more := ""
+	if len(shown) > limit {
+		shown = shown[:limit]
+		more = ", …"
+	}
+	return fmt.Sprintf("sbrt: blocked %d %s: %s%s", len(blocked), noun, strings.Join(shown, ", "), more)
+}
+
+func (p *Proxy) Serve(l net.Listener) error {
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.Out.URL = r.In.URL
+			r.Out.Host = r.In.Host
+		},
+		Transport: &http.Transport{
+			Proxy: nil,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return p.connect(ctx, addr)
+			},
+			ForceAttemptHTTP2:     false,
+			MaxIdleConns:          32,
+			IdleConnTimeout:       90 * time.Second,
+			ResponseHeaderTimeout: 0,
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			writeError(w, err)
+		},
+	}
+	p.server = &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodConnect {
+				p.handleConnect(w, r)
+				return
+			}
+			if !r.URL.IsAbs() || r.URL.Scheme != "http" {
+				http.Error(w, "sbrt: the proxy only accepts absolute http:// URLs and CONNECT", http.StatusBadRequest)
+				return
+			}
+			if r.URL.Port() == "" {
+				r.URL.Host = net.JoinHostPort(r.URL.Hostname(), "80")
+			}
+			rp.ServeHTTP(w, r)
+		}),
+		ReadHeaderTimeout: 30 * time.Second,
+		ErrorLog:          nil,
+	}
+	err := p.server.Serve(l)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func (p *Proxy) Close() error {
+	if p.server == nil {
+		return nil
+	}
+	return p.server.Close()
+}
+
+func writeError(w http.ResponseWriter, err error) {
+	var de *deniedError
+	if errors.As(err, &de) {
+		http.Error(w, de.Error(), http.StatusForbidden)
+		return
+	}
+	http.Error(w, "sbrt: "+err.Error(), http.StatusBadGateway)
+}
+
+func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
+	upstream, err := p.connect(r.Context(), r.Host)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		upstream.Close()
+		http.Error(w, "sbrt: hijacking not supported", http.StatusInternalServerError)
+		return
+	}
+	client, buf, err := hj.Hijack()
+	if err != nil {
+		upstream.Close()
+		return
+	}
+	if _, err := client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+		client.Close()
+		upstream.Close()
+		return
+	}
+	splice(client, buf.Reader, upstream)
+}
+
+func splice(client net.Conn, buffered *bufio.Reader, upstream net.Conn) {
+	done := make(chan struct{}, 2)
+	go func() {
+		io.Copy(upstream, buffered)
+		closeWrite(upstream)
+		done <- struct{}{}
+	}()
+	go func() {
+		io.Copy(client, upstream)
+		closeWrite(client)
+		done <- struct{}{}
+	}()
+	<-done
+	<-done
+	client.Close()
+	upstream.Close()
+}
+
+func closeWrite(c net.Conn) {
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		cw.CloseWrite()
+	} else {
+		c.Close()
+	}
+}

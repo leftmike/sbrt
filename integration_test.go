@@ -7,6 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -339,5 +342,60 @@ func TestSandboxSeccomp(t *testing.T) {
 		if !strings.Contains(out, want+"\n") {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
+	}
+}
+
+func TestSandboxNetwork(t *testing.T) {
+	se := newSandboxEnv(t)
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl not installed")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "hello from host")
+	}))
+	defer srv.Close()
+	addr := srv.Listener.Addr().String()
+	_, port, _ := net.SplitHostPort(addr)
+	url := "http://" + addr + "/"
+
+	script := strings.Join([]string{
+		`echo "plain: $(curl -sS --noproxy '' ` + url + ` 2>&1)"`,
+		`echo "tunnel: $(curl -sS -p --noproxy '' ` + url + ` 2>&1)"`,
+		`echo "other port: $(curl -sS --noproxy '' -o /dev/null -w '%{http_code}' http://127.0.0.1:1/ 2>&1)"`,
+		`echo "unlisted: $(curl -sS https://example.com/ 2>&1)"`,
+		`echo "wildcard+deny: $(curl -sS https://www.example.org/ 2>&1)"`,
+		`echo "direct: $(curl -sS --noproxy '*' ` + url + ` 2>&1)"`,
+		`echo "env: $HTTPS_PROXY"`,
+	}, "; ")
+	out, code := se.sh(t, script, "-a", "127.0.0.1:"+port, "-a", "*.example.org", "-x", "www.example.org")
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	for _, want := range []string{
+		"plain: hello from host",
+		"tunnel: hello from host",
+		"other port: 403",
+		"unlisted: curl: (", "wildcard+deny: curl: (",
+		"direct: curl: (7)",
+		"CONNECT tunnel failed, response 403",
+		"env: http://127.0.0.1:3128",
+		"sbrt: blocked 3 hosts:",
+		"example.com:443", "www.example.org:443", "127.0.0.1:1",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	entries, _ := os.ReadDir(filepath.Join(se.home, ".sbrt", "run"))
+	if len(entries) != 0 {
+		t.Errorf("run dir not cleaned up: %v", entries)
+	}
+}
+
+func TestSandboxNoNetwork(t *testing.T) {
+	se := newSandboxEnv(t)
+	out, _ := se.sh(t, `echo "proxy=[$HTTPS_PROXY]"; ls /run/sbrt`)
+	if !strings.Contains(out, "proxy=[]") || strings.Contains(out, "proxy.sock") {
+		t.Errorf("no allow list should mean no proxy at all:\n%s", out)
 	}
 }

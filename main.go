@@ -17,6 +17,7 @@ import (
 	"github.com/leftmike/sbrt/config"
 	"github.com/leftmike/sbrt/inner"
 	"github.com/leftmike/sbrt/policy"
+	"github.com/leftmike/sbrt/proxy"
 	"github.com/leftmike/sbrt/sandbox"
 	"github.com/leftmike/sbrt/trust"
 )
@@ -249,7 +250,35 @@ func (a *app) cmdRun(args []string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return sb.Run(context.Background(), p, sandbox.ProxyEndpoint{})
+
+	var px sandbox.ProxyEndpoint
+	var prx *proxy.Proxy
+	if len(p.Allow) > 0 {
+		dir, err := prepareRunDir(a.home)
+		if err != nil {
+			return 0, err
+		}
+		defer os.RemoveAll(dir)
+		px.Socket = filepath.Join(dir, "proxy.sock")
+		l, err := listenUnix(px.Socket)
+		if err != nil {
+			return 0, err
+		}
+		prx = &proxy.Proxy{Allow: p.Allow, Deny: p.Deny}
+		if *verbose {
+			prx.Log = a.stderr
+		}
+		go prx.Serve(l)
+		defer prx.Close()
+	}
+
+	code, err := sb.Run(context.Background(), p, px)
+	if prx != nil {
+		if s := proxy.Summary(prx.Blocked(), 5); s != "" {
+			fmt.Fprintln(a.stderr, s)
+		}
+	}
+	return code, err
 }
 
 func (a *app) loadProject(path string) (*config.Config, error) {
@@ -332,7 +361,7 @@ func (a *app) printPolicy(cfg *config.Config, p *policy.Policy, verbose bool) er
 
 	fmt.Fprintln(w, "\nnetwork:")
 	if len(p.Allow) == 0 {
-		fmt.Fprintln(w, "  (none)")
+		fmt.Fprintln(w, "  (none: no network access)")
 	}
 	for _, hp := range p.Allow {
 		fmt.Fprintf(w, "  allow %s\n", hp)
@@ -342,7 +371,11 @@ func (a *app) printPolicy(cfg *config.Config, p *policy.Policy, verbose bool) er
 	}
 
 	fmt.Fprintln(w, "\nbwrap command:")
-	args, err := sandbox.BwrapArgs(p, sandbox.Options{Self: a.self, StatusFD: 3, SeccompFD: 4})
+	opts := sandbox.Options{Self: a.self, StatusFD: 3, SeccompFD: 4}
+	if len(p.Allow) > 0 {
+		opts.ProxySocket = filepath.Join(config.Dir(a.home), "run", "<pid>", "proxy.sock")
+	}
+	args, err := sandbox.BwrapArgs(p, opts)
 	if err != nil {
 		return err
 	}
