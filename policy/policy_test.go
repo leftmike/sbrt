@@ -260,3 +260,36 @@ func TestResolveEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestClassify(t *testing.T) {
+	p := &Policy{
+		Rules: []Rule{
+			{Path: "/home/u", Access: Read},
+			{Path: "/home/u/.ssh", Access: Deny},
+			{Path: "/home/u/proj", Access: Write},
+			{Path: "/tmp/shared", Access: Write},
+		},
+		Masks:        []Rule{{Path: "/home/u/.sbrt", Access: Deny}},
+		Placeholders: []string{"/work"},
+	}
+	local := []string{"/proc", "/dev", "/tmp", "/run/sbrt"}
+	cases := map[string]string{
+		"/home/u/notes":          ClassRead,
+		"/home/u/proj/main.go":   ClassWrite,
+		"/home/u/.ssh/id":        ClassDeny,
+		"/home/u/.sbrt/sbrt.hcl": ClassSbrt,
+		"/etc/shadow":            ClassOutside,
+		"/proc/self/status":      ClassSandbox,
+		"/tmp/x":                 ClassSandbox,
+		"/tmp/shared/y":          ClassWrite,
+		"/run/sbrt/sbrt":         ClassSandbox,
+		"/work":                  ClassSandbox,
+		"/work/file":             ClassOutside,
+		"/home/u/proj/../x":      ClassRead,
+	}
+	for path, want := range cases {
+		if got := p.Classify(path, local); got != want {
+			t.Errorf("Classify(%q) = %q, want %q", path, got, want)
+		}
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -407,5 +408,75 @@ func TestSandboxNoNetwork(t *testing.T) {
 	out, _ := se.sh(t, `echo "proxy=[$HTTPS_PROXY]"; ls /run/sbrt`)
 	if !strings.Contains(out, "proxy=[]") || strings.Contains(out, "proxy.sock") {
 		t.Errorf("no allow list should mean no proxy at all:\n%s", out)
+	}
+}
+
+func TestSandboxLogFiles(t *testing.T) {
+	se := newSandboxEnv(t)
+	logPath := filepath.Join(se.proj, "files.log")
+	script := `PATH=/usr/bin:/bin; cat ~/notes; cat ~/.ssh/id_ed25519; cat ~/.sbrt/sbrt.hcl; cat /etc/shadow; ` +
+		`cd src && touch new && ls .. > /dev/null; echo "fds: $(ls /proc/self/fd | tr '\n' ' ')"; exit 7`
+	out, code := se.sh(t, script, "--log-files", logPath)
+	if code != 7 {
+		t.Errorf("exit %d, want 7\n%s", code, out)
+	}
+	if strings.TrimSpace(lastLine(out, "fds: ")) != "fds: 0 1 2 3" {
+		t.Errorf("the command should only inherit stdio (3 is ls's own fd):\n%s", out)
+	}
+	for _, want := range []string{"sbrt: ", "paths outside your grants:"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("summary missing %q:\n%s", want, out)
+		}
+	}
+
+	fi, err := os.Stat(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("log mode %v, want 0600", fi.Mode().Perm())
+	}
+	b, _ := os.ReadFile(logPath)
+	log := string(b)
+	for _, want := range []string{
+		" execve read /usr/bin/sh\n",
+		" openat read " + filepath.Join(se.home, "notes") + "\n",
+		" deny " + filepath.Join(se.home, ".ssh/id_ed25519") + "\n",
+		" sbrt " + filepath.Join(se.home, ".sbrt/sbrt.hcl") + "\n",
+		" outside /etc/shadow\n",
+		" chdir write " + filepath.Join(se.proj, "src") + "\n",
+		" openat write " + filepath.Join(se.proj, "src/new") + "\n",
+		" openat write " + se.proj + "\n",
+		" sandbox /proc/",
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("log missing %q", want)
+		}
+	}
+	if t.Failed() {
+		t.Logf("log:\n%s", log)
+	}
+}
+
+func lastLine(out, prefix string) string {
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, prefix) {
+			return l
+		}
+	}
+	return ""
+}
+
+func TestSandboxLogFilesIOUring(t *testing.T) {
+	se := newSandboxEnv(t)
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+	nr := map[string]string{"amd64": "425", "arm64": "425"}[runtime.GOARCH]
+	script := `python3 -c 'import ctypes,errno; l=ctypes.CDLL(None,use_errno=True); ` +
+		`r=l.syscall(` + nr + `,1,ctypes.create_string_buffer(120)); print("io_uring", errno.errorcode[ctypes.get_errno()] if r<0 else "ok")'`
+	out, _ := se.sh(t, script, "--log-files", filepath.Join(se.proj, "f.log"))
+	if !strings.Contains(out, "io_uring EPERM") {
+		t.Errorf("io_uring_setup must fail while logging:\n%s", out)
 	}
 }

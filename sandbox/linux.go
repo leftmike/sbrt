@@ -20,6 +20,7 @@ import (
 
 	"github.com/leftmike/sbrt/inner"
 	"github.com/leftmike/sbrt/policy"
+	"github.com/leftmike/sbrt/seccomp"
 )
 
 var minBwrap = [2]int{0, 8}
@@ -90,14 +91,17 @@ func foreground(f *os.File) bool {
 	return err == nil && pgrp == unix.Getpgrp()
 }
 
-func (b *bwrap) Run(ctx context.Context, p *policy.Policy, px ProxyEndpoint) (int, error) {
+func (b *bwrap) Run(ctx context.Context, p *policy.Policy, ro RunOptions) (int, error) {
+	if ro.TraceFiles != nil && !kernelAtLeast(5, 5) {
+		return 0, errors.New("--log-files needs Linux 5.5 or newer (seccomp user notification)")
+	}
 	jobControl := foreground(b.stdio[0])
 	args, err := BwrapArgs(p, Options{Self: b.self, StatusFD: 3, SeccompFD: 4, JobControl: jobControl,
-		ProxySocket: px.Socket})
+		TraceFiles: ro.TraceFiles != nil, ProxySocket: ro.Proxy.Socket})
 	if err != nil {
 		return 0, err
 	}
-	filter, err := SeccompProgram(runtime.GOARCH)
+	filter, err := seccomp.Sandbox(runtime.GOARCH)
 	if err != nil {
 		return 0, err
 	}
@@ -129,6 +133,25 @@ func (b *bwrap) Run(ctx context.Context, p *policy.Policy, px ProxyEndpoint) (in
 		extra = append(extra, stoppedW, resumeR)
 	}
 
+	logDone := make(chan struct{})
+	if ro.TraceFiles != nil {
+		logR, logW, err := os.Pipe()
+		if err != nil {
+			return 0, err
+		}
+		for len(extra) < inner.LogFD-3 {
+			extra = append(extra, nil)
+		}
+		extra = append(extra, logW)
+		go func() {
+			defer close(logDone)
+			defer logR.Close()
+			ro.TraceFiles(logR)
+		}()
+	} else {
+		close(logDone)
+	}
+
 	cmd := exec.CommandContext(ctx, b.path, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = b.stdio[0], b.stdio[1], b.stdio[2]
 	cmd.ExtraFiles = extra
@@ -146,6 +169,7 @@ func (b *bwrap) Run(ctx context.Context, p *policy.Policy, px ProxyEndpoint) (in
 	if err != nil {
 		return 0, err
 	}
+	defer func() { <-logDone }()
 	if jobControl {
 		go b.relayJobControl(stoppedR, resumeW)
 		defer b.reclaimTerminal()
@@ -247,6 +271,16 @@ func (b *bwrap) relayJobControl(stopped, resume *os.File) {
 func (b *bwrap) reclaimTerminal() {
 	signal.Ignore(syscall.SIGTTOU)
 	unix.IoctlSetPointerInt(int(b.stdio[0].Fd()), unix.TIOCSPGRP, unix.Getpgrp())
+}
+
+func kernelAtLeast(major, minor int) bool {
+	var u unix.Utsname
+	if err := unix.Uname(&u); err != nil {
+		return false
+	}
+	var maj, min int
+	fmt.Sscanf(unix.ByteSliceToString(u.Release[:]), "%d.%d", &maj, &min)
+	return maj > major || maj == major && min >= minor
 }
 
 func readSysctl(path string) string {

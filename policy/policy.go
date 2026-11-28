@@ -281,3 +281,42 @@ func parsePatterns(entries []config.Entry) ([]HostPattern, error) {
 func (p *Policy) Covering(path string) *Rule {
 	return nearest(p.Rules, path)
 }
+
+const (
+	ClassWrite   = "write"
+	ClassRead    = "read"
+	ClassDeny    = "deny"
+	ClassOutside = "outside"
+	ClassSbrt    = "sbrt"
+	ClassSandbox = "sandbox"
+)
+
+// Classify says how a path seen inside the sandbox relates to the policy. local
+// lists sandbox-only mounts (e.g. /proc, /tmp); placeholders count only exactly.
+func (p *Policy) Classify(path string, local []string) string {
+	path = filepath.Clean(path)
+	for _, m := range p.Masks {
+		if covers(m.Path, path) {
+			return ClassSbrt
+		}
+	}
+	r := nearest(p.Rules, path)
+	ruleLen := -1
+	if r != nil {
+		ruleLen = len(r.Path)
+	}
+	for _, l := range local {
+		if covers(l, path) && len(l) > ruleLen {
+			return ClassSandbox
+		}
+	}
+	for _, ph := range p.Placeholders {
+		if ph == path && len(ph) > ruleLen {
+			return ClassSandbox
+		}
+	}
+	if r == nil {
+		return ClassOutside
+	}
+	return r.Access.String()
+}

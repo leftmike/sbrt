@@ -15,6 +15,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/leftmike/sbrt/config"
+	"github.com/leftmike/sbrt/filelog"
 	"github.com/leftmike/sbrt/inner"
 	"github.com/leftmike/sbrt/policy"
 	"github.com/leftmike/sbrt/proxy"
@@ -38,6 +39,7 @@ Run flags:
   -a, --allow-net PATTERN  allow network access to HOST[:PORT]
   -x, --deny-net PATTERN   deny network access to HOST[:PORT]
   -c, --config FILE        use this config file instead of ./sbrt.hcl or ~/.sbrt/sbrt.hcl
+      --log-files FILE     log every path the command tries to use
       --dry-run            print the resolved policy and bwrap command
   -v                       verbose
 `
@@ -58,6 +60,9 @@ type app struct {
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "__inner" {
 		os.Exit(inner.Main(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "__trace" {
+		os.Exit(inner.TraceMain(os.Args[2:]))
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -177,6 +182,7 @@ func (a *app) cmdRun(args []string) (int, error) {
 	set.Var(&configPath, "config", "")
 	dryRun := set.Bool("dry-run", false, "")
 	verbose := set.Bool("v", false, "")
+	logFiles := set.String("log-files", "", "")
 	if err := set.Parse(args); err != nil {
 		return 0, err
 	}
@@ -225,7 +231,7 @@ func (a *app) cmdRun(args []string) (int, error) {
 		return 0, err
 	}
 
-	var px sandbox.ProxyEndpoint
+	var ro sandbox.RunOptions
 	var prx *proxy.Proxy
 	if len(p.Allow) > 0 {
 		dir, err := prepareRunDir(a.home)
@@ -233,8 +239,8 @@ func (a *app) cmdRun(args []string) (int, error) {
 			return 0, err
 		}
 		defer os.RemoveAll(dir)
-		px.Socket = filepath.Join(dir, "proxy.sock")
-		l, err := listenUnix(px.Socket)
+		ro.Proxy.Socket = filepath.Join(dir, "proxy.sock")
+		l, err := listenUnix(ro.Proxy.Socket)
 		if err != nil {
 			return 0, err
 		}
@@ -246,7 +252,23 @@ func (a *app) cmdRun(args []string) (int, error) {
 		defer prx.Close()
 	}
 
-	code, err := sb.Run(context.Background(), p, px)
+	var fl *filelog.Logger
+	if *logFiles != "" {
+		f, err := os.OpenFile(a.abs(*logFiles), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		if err != nil {
+			return 0, err
+		}
+		defer f.Close()
+		fl = &filelog.Logger{Policy: p, Out: f}
+		ro.TraceFiles = fl.Consume
+	}
+
+	code, err := sb.Run(context.Background(), p, ro)
+	if fl != nil {
+		if s := filelog.Summary(fl.Missed(), a.home, 5); s != "" {
+			fmt.Fprintln(a.stderr, s)
+		}
+	}
 	if prx != nil {
 		if s := proxy.Summary(prx.Blocked(), 5); s != "" {
 			fmt.Fprintln(a.stderr, s)

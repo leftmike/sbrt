@@ -1,4 +1,4 @@
-package sandbox
+package seccomp
 
 import (
 	"encoding/binary"
@@ -54,7 +54,7 @@ func runBPF(t *testing.T, prog []byte, d seccompData) uint32 {
 	return 0
 }
 
-func TestSeccompProgram(t *testing.T) {
+func TestSandbox(t *testing.T) {
 	const (
 		allow  = seccompRetAllow
 		eperm  = seccompRetErrno | errnoEPERM
@@ -99,7 +99,7 @@ func TestSeccompProgram(t *testing.T) {
 		},
 	}
 	for goarch, tcs := range cases {
-		prog, err := SeccompProgram(goarch)
+		prog, err := Sandbox(goarch)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -112,7 +112,7 @@ func TestSeccompProgram(t *testing.T) {
 			}
 		}
 	}
-	if _, err := SeccompProgram("mips"); err == nil {
+	if _, err := Sandbox("mips"); err == nil {
 		t.Error("expected error for unsupported architecture")
 	}
 }

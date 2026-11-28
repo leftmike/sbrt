@@ -20,6 +20,7 @@ type Options struct {
 	StatusFD    int
 	SeccompFD   int
 	JobControl  bool
+	TraceFiles  bool
 	ProxySocket string
 }
 
@@ -111,6 +112,9 @@ func BwrapArgs(p *policy.Policy, opts Options) ([]string, error) {
 	args = append(args, "--chdir", p.Cwd, "--", InnerPath, "__inner")
 	if opts.JobControl {
 		args = append(args, "--job-control")
+	}
+	if opts.TraceFiles {
+		args = append(args, "--trace-files")
 	}
 	if opts.ProxySocket != "" {
 		args = append(args, "--proxy", inner.ProxySocket)

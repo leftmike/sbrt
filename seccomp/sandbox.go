@@ -1,4 +1,4 @@
-package sandbox
+package seccomp
 
 import (
 	"encoding/binary"
@@ -53,7 +53,7 @@ type insn struct {
 	label  string
 }
 
-func SeccompProgram(goarch string) ([]byte, error) {
+func Sandbox(goarch string) ([]byte, error) {
 	tables, ok := archTables[goarch]
 	if !ok {
 		return nil, fmt.Errorf("seccomp: unsupported architecture %s", goarch)

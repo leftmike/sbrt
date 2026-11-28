@@ -23,13 +23,20 @@ const (
 )
 
 func Main(args []string) int {
+	for fd := 3; fd <= LogFD; fd++ {
+		unix.CloseOnExec(fd)
+	}
 	jobControl := false
+	traceFiles := false
 	proxySocket := ""
 flags:
 	for len(args) > 0 {
 		switch {
 		case args[0] == "--job-control":
 			jobControl = true
+			args = args[1:]
+		case args[0] == "--trace-files":
+			traceFiles = true
 			args = args[1:]
 		case args[0] == "--proxy" && len(args) > 1:
 			proxySocket = args[1]
@@ -71,10 +78,36 @@ flags:
 		stopped = os.NewFile(StoppedFD, "stopped")
 		resume = os.NewFile(ResumeFD, "resume")
 	}
-	proc, err := os.StartProcess(path, args, attr)
+	startPath, startArgs := path, args
+	var traceSock *os.File
+	if traceFiles {
+		self, err := os.Executable()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sbrt: %v\n", err)
+			return 125
+		}
+		pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sbrt: socketpair: %v\n", err)
+			return 125
+		}
+		traceSock = os.NewFile(uintptr(pair[0]), "trace")
+		child := os.NewFile(uintptr(pair[1]), "trace-child")
+		attr.Files = append(attr.Files, child)
+		startPath = self
+		startArgs = append([]string{"sbrt", "__trace", path}, args...)
+	}
+	proc, err := os.StartProcess(startPath, startArgs, attr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sbrt: %s: %v\n", args[0], err)
 		return 126
+	}
+	if traceSock != nil {
+		attr.Files[3].Close()
+		if listener, err := receiveListener(traceSock); err == nil {
+			go serveNotifications(listener, os.NewFile(LogFD, "log"))
+		}
+		traceSock.Close()
 	}
 	if jobControl {
 		signal.Ignore(syscall.SIGTTOU)

@@ -103,7 +103,7 @@ type fakeSandbox struct {
 	err    error
 }
 
-func (f *fakeSandbox) Run(ctx context.Context, p *policy.Policy, px sandbox.ProxyEndpoint) (int, error) {
+func (f *fakeSandbox) Run(ctx context.Context, p *policy.Policy, ro sandbox.RunOptions) (int, error) {
 	f.policy = p
 	return f.code, f.err
 }
