@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/leftmike/sbrt/config"
 )
@@ -173,6 +174,9 @@ func skipReason(err error) string {
 	}
 	if errors.Is(err, fs.ErrPermission) {
 		return "permission denied"
+	}
+	if errors.Is(err, syscall.ELOOP) || strings.Contains(err.Error(), "too many links") {
+		return "symlink loop"
 	}
 	return err.Error()
 }
