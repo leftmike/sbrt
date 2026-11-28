@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/leftmike/sbrt/policy"
 )
@@ -267,5 +268,27 @@ func TestSummary(t *testing.T) {
 	}
 	if s := Summary([]string{"a:1", "b:2", "c:3"}, 2); s != "sbrt: blocked 3 hosts: a:1, b:2, …" {
 		t.Errorf("limit: %q", s)
+	}
+}
+
+func TestCloseBeforeServe(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &Proxy{}
+	p.Close()
+	done := make(chan error, 1)
+	go func() { done <- p.Serve(l) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve kept running after Close")
+	}
+	if _, err := net.Dial("tcp", l.Addr().String()); err == nil {
+		t.Error("the listener should be closed")
 	}
 }

@@ -29,6 +29,7 @@ type Proxy struct {
 	mu      sync.Mutex
 	blocked map[string]int
 	server  *http.Server
+	closed  bool
 }
 
 type Decision struct {
@@ -236,7 +237,7 @@ func (p *Proxy) Serve(l net.Listener) error {
 			writeError(w, err)
 		},
 	}
-	p.server = &http.Server{
+	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodConnect {
 				p.handleConnect(w, r)
@@ -254,14 +255,26 @@ func (p *Proxy) Serve(l net.Listener) error {
 		ReadHeaderTimeout: 30 * time.Second,
 		ErrorLog:          nil,
 	}
-	err := p.server.Serve(l)
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		l.Close()
+		return nil
+	}
+	p.server = srv
+	p.mu.Unlock()
+	err := srv.Serve(l)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err
 }
 
+// Close may run before Serve has started; Serve then returns at once.
 func (p *Proxy) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.closed = true
 	if p.server == nil {
 		return nil
 	}

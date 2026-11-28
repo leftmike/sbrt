@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -290,5 +291,108 @@ func TestInitStdoutRoundTrips(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(ta.home, ".sbrt")); err == nil {
 		t.Error("init -o - must not create ~/.sbrt")
+	}
+}
+
+func TestNoConfigNeverStartsSandbox(t *testing.T) {
+	for _, args := range [][]string{
+		{"--", "true"},
+		{"-e", "PATH", "-a", "example.com", "-x", "evil.com", "--", "true"},
+		{"-d", "~/.ssh", "--", "true"},
+	} {
+		ta := newTestApp(t)
+		fake := &fakeSandbox{}
+		started := false
+		ta.sandbox = func() (sandbox.Sandbox, error) { started = true; return fake, nil }
+		if code := ta.main(args); code != exitSetup {
+			t.Errorf("%v: exit %d, want %d", args, code, exitSetup)
+		}
+		want := "no config found at " + filepath.Join(ta.home, ".sbrt", "sbrt.hcl") + "; run 'sbrt init'"
+		if !strings.Contains(ta.errOut.String(), want) {
+			t.Errorf("%v: stderr %q, want %q", args, ta.errOut, want)
+		}
+		if started || fake.policy != nil {
+			t.Errorf("%v: the sandbox must not be started without a config", args)
+		}
+	}
+}
+
+func TestMissingConfigFlag(t *testing.T) {
+	ta := newTestApp(t)
+	missing := filepath.Join(ta.proj, "nope.hcl")
+	if code := ta.main([]string{"--dry-run", "-c", missing, "-w", "."}); code != exitSetup {
+		t.Errorf("exit %d, want %d", code, exitSetup)
+	}
+	if !strings.Contains(ta.errOut.String(), missing) || strings.Contains(ta.errOut.String(), "no config found") {
+		t.Errorf("a missing --config file is its own error: %s", ta.errOut)
+	}
+}
+
+func TestFlagsOnlyExactly(t *testing.T) {
+	ta := newTestApp(t)
+	ta.write(t, filepath.Join(ta.proj, "docs", "x"), "")
+	ta.write(t, filepath.Join(ta.proj, ".env"), "")
+	fake := &fakeSandbox{}
+	ta.sandbox = func() (sandbox.Sandbox, error) { return fake, nil }
+	args := []string{
+		"-w", ".", "-r", "docs", "-d", ".env", "-r", "/nonexistent",
+		"-e", "PATH", "-e", "CI=1", "-a", "example.com:443", "-x", "bad.example.com",
+		"--", "make",
+	}
+	if code := ta.main(args); code != 0 {
+		t.Fatalf("exit %d: %s", code, ta.errOut)
+	}
+	p := fake.policy
+
+	type rule struct {
+		path   string
+		access policy.Access
+	}
+	var got []rule
+	for _, r := range p.Rules {
+		got = append(got, rule{r.Path, r.Access})
+	}
+	want := []rule{
+		{ta.proj, policy.Write},
+		{filepath.Join(ta.proj, ".env"), policy.Deny},
+		{filepath.Join(ta.proj, "docs"), policy.Read},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("rules:\n got  %v\n want %v", got, want)
+	}
+	if len(p.Skipped) != 1 || p.Skipped[0].Path != "/nonexistent" || p.Skipped[0].Origin != "flag -r" {
+		t.Errorf("skipped: %+v", p.Skipped)
+	}
+	if len(p.Masks) != 0 {
+		t.Errorf("no config file and no ~/.sbrt, so nothing to mask: %+v", p.Masks)
+	}
+	if fmt.Sprint(p.Placeholders) != fmt.Sprint([]string{ta.home}) {
+		t.Errorf("home isn't granted, so it gets an empty placeholder: %v", p.Placeholders)
+	}
+
+	var allow, deny []string
+	for _, a := range p.Allow {
+		allow = append(allow, a.Raw)
+	}
+	for _, d := range p.Deny {
+		deny = append(deny, d.Raw)
+	}
+	if fmt.Sprint(allow) != "[example.com:443]" || fmt.Sprint(deny) != "[bad.example.com]" {
+		t.Errorf("network: allow %v deny %v", allow, deny)
+	}
+	wantEnv := []string{"CI=1", "HOME=" + ta.home, "PATH=/bin", "TMPDIR=/tmp"}
+	if fmt.Sprint(p.Env) != fmt.Sprint(wantEnv) {
+		t.Errorf("env:\n got  %v\n want %v", p.Env, wantEnv)
+	}
+	if fmt.Sprint(p.Command) != "[make]" {
+		t.Errorf("command: %v", p.Command)
+	}
+
+	ta.out.Reset()
+	if code := ta.main(append([]string{"--dry-run"}, args...)); code != 0 {
+		t.Fatalf("dry-run: exit %d: %s", code, ta.errOut)
+	}
+	if !strings.Contains(ta.out.String(), "config file: (none; flags only)") {
+		t.Errorf("dry-run should say no config file was used:\n%s", ta.out)
 	}
 }
