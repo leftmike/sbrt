@@ -325,6 +325,9 @@ func (a *app) printPolicy(cfg *config.Config, p *policy.Policy, verbose bool) er
 		if r.Written != "" {
 			line += " (written as " + r.Written + ")"
 		}
+		if r.Pin {
+			line += " (pinned: holds a read-only or hidden path)"
+		}
 		fmt.Fprintln(w, line)
 	}
 	for _, m := range p.Masks {

@@ -108,6 +108,7 @@ func TestResolveOrderAndSpecificity(t *testing.T) {
 		{"/home/proj", Write},
 		{"/home/secrets", Deny},
 		{"/home/proj/.env", Deny},
+		{"/home/proj/.git", Write},
 		{"/home/secrets/public.pem", Read},
 		{"/home/proj/.git/hooks", Read},
 	}

@@ -42,6 +42,7 @@ type Rule struct {
 	Dir     bool
 	Origin  string
 	Written string
+	Pin     bool
 }
 
 type Skip struct {
@@ -85,6 +86,7 @@ func Resolve(in Input) (*Policy, error) {
 	}
 	p.resolvePlaceholders()
 	p.resolveMasks(cfg)
+	p.pinCarveOuts()
 
 	var err error
 	if p.Allow, err = parsePatterns(cfg.Allow); err != nil {
@@ -197,6 +199,53 @@ func (p *Policy) place(rules []Rule) []Rule {
 	}
 	sortRules(placed)
 	return placed
+}
+
+// pinCarveOuts protects read-only and hidden paths inside a write grant. The
+// directories between the grant and such a path are writable, so the sandbox
+// could rename one aside and recreate the path with its own contents. A mount
+// point can't be renamed or removed, so each of those directories is bound
+// onto itself: still writable, but fixed in place.
+func (p *Policy) pinCarveOuts() {
+	exists := map[string]bool{}
+	for _, r := range p.Rules {
+		exists[r.Path] = true
+	}
+	var pins []Rule
+	protect := func(path string) {
+		var anc *Rule
+		for i := range p.Rules {
+			r := &p.Rules[i]
+			if r.Path != path && covers(r.Path, path) && (anc == nil || len(r.Path) > len(anc.Path)) {
+				anc = r
+			}
+		}
+		if anc == nil || anc.Access != Write {
+			return
+		}
+		for d := filepath.Dir(path); d != anc.Path && covers(anc.Path, d); d = filepath.Dir(d) {
+			if exists[d] {
+				break
+			}
+			exists[d] = true
+			pins = append(pins, Rule{
+				Path: d, Source: filepath.Join(anc.Source, strings.TrimPrefix(d, anc.Path)),
+				Access: Write, Dir: true, Origin: "sbrt", Pin: true,
+			})
+		}
+	}
+	for _, r := range p.Rules {
+		if r.Access != Write {
+			protect(r.Path)
+		}
+	}
+	for _, m := range p.Masks {
+		protect(m.Path)
+	}
+	if len(pins) > 0 {
+		p.Rules = append(p.Rules, pins...)
+		sortRules(p.Rules)
+	}
 }
 
 func skipReason(err error) string {
