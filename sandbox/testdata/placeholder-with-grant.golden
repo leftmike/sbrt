@@ -1,0 +1,23 @@
+bwrap \
+    --unshare-all \
+    --unshare-user \
+    --disable-userns \
+    --die-with-parent \
+    --as-pid-1 \
+    --cap-drop ALL \
+    --clearenv \
+    --json-status-fd 3 \
+    --seccomp 4 \
+    --setenv HOME '…' \
+    --setenv TMPDIR '…' \
+    --proc /proc \
+    --dev /dev \
+    --tmpfs /tmp \
+    --ro-bind /usr /usr \
+    --tmpfs /home/u \
+    --bind /home/u/proj /home/u/proj \
+    --ro-bind /home/u/proj/.git/hooks /home/u/proj/.git/hooks \
+    --ro-bind /opt/sbrt /run/sbrt/sbrt \
+    --remount-ro /home/u \
+    --chdir /home/u/proj \
+    -- /run/sbrt/sbrt __inner -- make

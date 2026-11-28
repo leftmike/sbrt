@@ -1,0 +1,21 @@
+bwrap \
+    --unshare-all \
+    --unshare-user \
+    --disable-userns \
+    --die-with-parent \
+    --as-pid-1 \
+    --cap-drop ALL \
+    --clearenv \
+    --setenv HOME '…' \
+    --setenv TMPDIR '…' \
+    --proc /proc \
+    --dev /dev \
+    --tmpfs /tmp \
+    --ro-bind /usr /usr \
+    --tmpfs /home/u \
+    --tmpfs /home/u/proj \
+    --ro-bind /opt/sbrt /run/sbrt/sbrt \
+    --remount-ro /home/u \
+    --remount-ro /home/u/proj \
+    --chdir /home/u/proj \
+    -- /run/sbrt/sbrt __inner -- true

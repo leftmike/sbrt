@@ -1,0 +1,28 @@
+bwrap \
+    --unshare-all \
+    --unshare-user \
+    --disable-userns \
+    --die-with-parent \
+    --as-pid-1 \
+    --cap-drop ALL \
+    --clearenv \
+    --json-status-fd 3 \
+    --seccomp 4 \
+    --setenv HOME '…' \
+    --setenv TMPDIR '…' \
+    --setenv HTTP_PROXY '…' \
+    --setenv HTTPS_PROXY '…' \
+    --setenv http_proxy '…' \
+    --setenv https_proxy '…' \
+    --setenv NO_PROXY '…' \
+    --setenv no_proxy '…' \
+    --setenv NODE_USE_ENV_PROXY '…' \
+    --proc /proc \
+    --dev /dev \
+    --tmpfs /tmp \
+    --ro-bind /usr /usr \
+    --bind /home/u /home/u \
+    --ro-bind /opt/sbrt /run/sbrt/sbrt \
+    --bind /home/u/.sbrt/run/7/proxy.sock /run/sbrt/proxy.sock \
+    --chdir /home/u \
+    -- /run/sbrt/sbrt __inner --job-control --trace-files --trace-procs --proxy /run/sbrt/proxy.sock -- claude --resume

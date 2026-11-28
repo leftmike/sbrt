@@ -1,0 +1,28 @@
+bwrap \
+    --unshare-all \
+    --unshare-user \
+    --disable-userns \
+    --die-with-parent \
+    --as-pid-1 \
+    --cap-drop ALL \
+    --clearenv \
+    --json-status-fd 3 \
+    --seccomp 4 \
+    --setenv HOME '…' \
+    --setenv TMPDIR '…' \
+    --proc /proc \
+    --dev /dev \
+    --tmpfs /tmp \
+    --ro-bind /usr /usr \
+    --bind /tmp /tmp \
+    --tmpfs /home/u \
+    --bind /dev/shm /dev/shm \
+    --tmpfs /tmp/cache \
+    --ro-bind /dev/null /tmp/secret.txt \
+    --tmpfs /tmp/cache/sbrt \
+    --ro-bind /opt/sbrt /run/sbrt/sbrt \
+    --remount-ro /home/u \
+    --remount-ro /tmp/cache \
+    --remount-ro /tmp/cache/sbrt \
+    --chdir /home/u \
+    -- /run/sbrt/sbrt __inner -- sh
