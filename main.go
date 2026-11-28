@@ -322,6 +322,9 @@ func (a *app) printPolicy(cfg *config.Config, p *policy.Policy, verbose bool) er
 		if r.Source != r.Path {
 			line += " -> " + r.Source
 		}
+		if r.Written != "" {
+			line += " (written as " + r.Written + ")"
+		}
 		fmt.Fprintln(w, line)
 	}
 	for _, m := range p.Masks {

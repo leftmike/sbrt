@@ -33,12 +33,15 @@ func (a Access) String() string {
 	return fmt.Sprintf("Access(%d)", int(a))
 }
 
+// Rule is one mount. Path is where it lands inside the sandbox; Written is
+// the path as the config spelled it, when symlinks moved it elsewhere.
 type Rule struct {
-	Path   string
-	Source string
-	Access Access
-	Dir    bool
-	Origin string
+	Path    string
+	Source  string
+	Access  Access
+	Dir     bool
+	Origin  string
+	Written string
 }
 
 type Skip struct {
@@ -154,6 +157,7 @@ func (p *Policy) resolvePaths(cfg *config.Config) error {
 		rules = append(rules, r)
 	}
 	sortRules(rules)
+	rules = p.place(rules)
 
 	for _, r := range rules {
 		if r.Access == Deny {
@@ -168,6 +172,33 @@ func (p *Policy) resolvePaths(cfg *config.Config) error {
 	return nil
 }
 
+// place moves each rule to where its path resolves inside the sandbox, using
+// the rules placed before it; two rules landing on one path keep the stricter.
+func (p *Policy) place(rules []Rule) []Rule {
+	var placed []Rule
+	at := map[string]int{}
+	for _, r := range rules {
+		dest, err := SandboxPath(r.Path, placed)
+		if err != nil {
+			p.Skipped = append(p.Skipped, Skip{r.Path, r.Origin, skipReason(err)})
+			continue
+		}
+		if dest != r.Path {
+			r.Written, r.Path = r.Path, dest
+		}
+		if i, ok := at[dest]; ok {
+			if r.Access < placed[i].Access {
+				placed[i] = r
+			}
+			continue
+		}
+		at[dest] = len(placed)
+		placed = append(placed, r)
+	}
+	sortRules(placed)
+	return placed
+}
+
 func skipReason(err error) string {
 	if errors.Is(err, fs.ErrNotExist) {
 		return "missing"
@@ -175,7 +206,7 @@ func skipReason(err error) string {
 	if errors.Is(err, fs.ErrPermission) {
 		return "permission denied"
 	}
-	if errors.Is(err, syscall.ELOOP) || strings.Contains(err.Error(), "too many links") {
+	if errors.Is(err, syscall.ELOOP) || errors.Is(err, errSymlinkLoop) || strings.Contains(err.Error(), "too many links") {
 		return "symlink loop"
 	}
 	return err.Error()
@@ -252,10 +283,18 @@ func (p *Policy) resolveMasks(cfg *config.Config) {
 		if err != nil {
 			continue
 		}
-		if n := nearest(p.Rules, path); n == nil || n.Access == Deny {
+		dest, err := SandboxPath(path, p.Rules)
+		if err != nil {
 			continue
 		}
-		p.Masks = append(p.Masks, Rule{Path: path, Access: Deny, Dir: fi.IsDir(), Origin: "sbrt"})
+		if n := nearest(p.Rules, dest); n == nil || n.Access == Deny {
+			continue
+		}
+		m := Rule{Path: dest, Access: Deny, Dir: fi.IsDir(), Origin: "sbrt"}
+		if dest != path {
+			m.Written = path
+		}
+		p.Masks = append(p.Masks, m)
 	}
 	sortRules(p.Masks)
 
@@ -299,6 +338,9 @@ const (
 // lists sandbox-only mounts (e.g. /proc, /tmp); placeholders count only exactly.
 func (p *Policy) Classify(path string, local []string) string {
 	path = filepath.Clean(path)
+	if resolved, err := SandboxPath(path, p.Rules); err == nil {
+		path = resolved
+	}
 	for _, m := range p.Masks {
 		if covers(m.Path, path) {
 			return ClassSbrt

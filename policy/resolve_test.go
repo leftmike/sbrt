@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/leftmike/sbrt/config"
@@ -137,7 +138,7 @@ func TestDenyInsideDenySkipped(t *testing.T) {
 
 func TestSymlinks(t *testing.T) {
 	root := t.TempDir()
-	mkdirs(t, root, "home", "real/dir", "real/secrets")
+	mkdirs(t, root, "home/dotfiles/ssh", "home/dotfiles/claude", "real/dir", "real/secrets")
 	if err := os.WriteFile(filepath.Join(root, "real/file"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -147,45 +148,82 @@ func TestSymlinks(t *testing.T) {
 	symlink(t, filepath.Join(root, "hop2"), filepath.Join(home, "chain"))
 	symlink(t, filepath.Join(root, "real"), filepath.Join(home, "parent"))
 	symlink(t, filepath.Join(root, "real/secrets"), filepath.Join(home, ".aws"))
+	symlink(t, "dotfiles/ssh", filepath.Join(home, ".ssh"))
+	symlink(t, filepath.Join(home, "dotfiles/claude"), filepath.Join(home, ".claude"))
 	symlink(t, filepath.Join(root, "nowhere"), filepath.Join(home, "dangling"))
 	symlink(t, filepath.Join(home, "loop2"), filepath.Join(home, "loop1"))
 	symlink(t, filepath.Join(home, "loop1"), filepath.Join(home, "loop2"))
 	symlink(t, filepath.Join(root, "real/dir"), filepath.Join(home, "same-target"))
 
 	p := resolveIn(t, root, &config.Config{
-		Read: entries("~", "~/file-link", "~/chain", "~/parent/dir", "~/dangling", "~/loop1", "~/same-target"),
-		Deny: entries("~/.aws"),
+		Read:  entries("~", "~/file-link", "~/chain", "~/parent/dir", "~/dangling", "~/loop1", "~/same-target"),
+		Write: entries("~/.claude"),
+		Deny:  entries("~/.aws", "~/.ssh"),
 	})
-	byPath := map[string]Rule{}
+	type placed struct {
+		path, source string
+		dir          bool
+		access       Access
+	}
+	got := map[string]placed{}
 	for _, r := range p.Rules {
-		byPath[r.Path] = r
-	}
-	check := func(path, source string, dir bool, access Access) {
-		t.Helper()
-		r, ok := byPath[filepath.Join(home, path)]
-		if !ok {
-			t.Errorf("%s: no rule", path)
-			return
+		w := r.Written
+		if w == "" {
+			w = r.Path
 		}
-		if r.Source != filepath.Join(root, source) || r.Dir != dir || r.Access != access {
-			t.Errorf("%s: %+v, want source %s dir %v %v", path, r, source, dir, access)
+		got[w[len(root):]] = placed{r.Path[len(root):], r.Source[len(root):], r.Dir, r.Access}
+	}
+	want := map[string]placed{
+		"/home":             {"/home", "/home", true, Read},
+		"/home/file-link":   {"/real/file", "/real/file", false, Read},
+		"/home/chain":       {"/hop2", "/real/dir", true, Read},
+		"/home/same-target": {"/real/dir", "/real/dir", true, Read},
+		"/home/.ssh":        {"/home/dotfiles/ssh", "/home/dotfiles/ssh", true, Deny},
+		"/home/.claude":     {"/home/dotfiles/claude", "/home/dotfiles/claude", true, Write},
+	}
+	for w, pl := range want {
+		if got[w] != pl {
+			t.Errorf("%s: got %+v, want %+v", w, got[w], pl)
 		}
 	}
-	check("file-link", "real/file", false, Read)
-	check("chain", "real/dir", true, Read)
-	check("parent/dir", "real/dir", true, Read)
-	check("same-target", "real/dir", true, Read)
-	check(".aws", "real/secrets", true, Deny)
+	if len(got) != len(want) {
+		t.Errorf("rules: %+v", got)
+	}
 
 	reasons := map[string]string{}
 	for _, s := range p.Skipped {
-		reasons[s.Path[len(home)+1:]] = s.Reason
+		reasons[s.Path[len(root):]] = s.Reason
 	}
-	if reasons["dangling"] != "missing" {
-		t.Errorf("dangling: %q", reasons["dangling"])
+	for path, reason := range map[string]string{
+		"/home/dangling": "missing",
+		"/home/loop1":    "symlink loop",
+		"/real/secrets":  "not inside a grant",
+	} {
+		if reasons[path] != reason {
+			t.Errorf("skipped %s: %q, want %q (all skipped: %v)", path, reasons[path], reason, reasons)
+		}
 	}
-	if reasons["loop1"] != "symlink loop" {
-		t.Errorf("loop1: %q", reasons["loop1"])
+}
+
+func TestSymlinkedHomeKeepsPaths(t *testing.T) {
+	root := t.TempDir()
+	mkdirs(t, root, "data/u/.ssh", "data/u/proj")
+	home := filepath.Join(root, "home")
+	symlink(t, filepath.Join(root, "data/u"), home)
+	p, err := Resolve(Input{
+		Config: &config.Config{Read: entries("~"), Write: entries("~/proj"), Deny: entries("~/.ssh")},
+		Home:   home, Cwd: home,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range p.Rules {
+		if !strings.HasPrefix(r.Path, home) || r.Written != "" {
+			t.Errorf("a symlinked home is bound at its own path, so nothing under it moves: %+v", r)
+		}
+	}
+	if len(p.Rules) != 3 {
+		t.Errorf("rules: %+v", p.Rules)
 	}
 }
 
@@ -203,5 +241,18 @@ func TestUnreadablePathSkipped(t *testing.T) {
 	p := resolveIn(t, root, &config.Config{Read: entries(filepath.Join(locked, "inner"))})
 	if len(p.Rules) != 0 || len(p.Skipped) != 1 || p.Skipped[0].Reason != "permission denied" {
 		t.Errorf("rules %+v skipped %+v", p.Rules, p.Skipped)
+	}
+}
+
+func TestClassifyFollowsSandboxSymlinks(t *testing.T) {
+	root := t.TempDir()
+	mkdirs(t, root, "home/dotfiles/ssh")
+	home := filepath.Join(root, "home")
+	symlink(t, "dotfiles/ssh", filepath.Join(home, ".ssh"))
+	p := resolveIn(t, root, &config.Config{Read: entries("~"), Deny: entries("~/.ssh")})
+	for _, path := range []string{home + "/.ssh/id_ed25519", home + "/dotfiles/ssh/id_ed25519"} {
+		if got := p.Classify(path, nil); got != ClassDeny {
+			t.Errorf("Classify(%s) = %s, want deny", path, got)
+		}
 	}
 }
