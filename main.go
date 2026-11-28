@@ -189,6 +189,11 @@ func (a *app) cmdRun(args []string) (int, error) {
 	}
 	cfg.Add(flags)
 
+	// ~/.sbrt must exist before resolving, or it gets no mask and a writable
+	// home would let the sandbox plant a global config for later runs.
+	if err := os.MkdirAll(config.Dir(a.home), 0o700); err != nil {
+		return 0, err
+	}
 	p, err := policy.Resolve(policy.Input{
 		Config:  cfg,
 		Home:    a.home,

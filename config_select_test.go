@@ -126,7 +126,7 @@ network {
 	for _, m := range p.Masks {
 		masks = append(masks, m.Path)
 	}
-	if fmt.Sprint(masks) != fmt.Sprint([]string{extra}) {
-		t.Errorf("only the chosen file should be masked (no ~/.sbrt exists here): %v", masks)
+	if fmt.Sprint(masks) != fmt.Sprint([]string{filepath.Join(ta.home, ".sbrt"), extra}) {
+		t.Errorf("~/.sbrt (always created) and the chosen file should be masked, nothing else: %v", masks)
 	}
 }
