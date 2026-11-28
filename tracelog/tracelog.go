@@ -6,9 +6,11 @@ import (
 	"io"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/leftmike/sbrt/inner"
 	"github.com/leftmike/sbrt/policy"
@@ -69,7 +71,7 @@ type FileLog struct {
 
 func (l *FileLog) add(now time.Time, r inner.Record) {
 	class := l.Policy.Classify(r.Path, SandboxLocal)
-	fmt.Fprintf(l.Out, "%s %d %s %s %s\n", now.Format(timeFormat), r.Pid, r.Syscall, class, r.Path)
+	fmt.Fprintf(l.Out, "%s %d %s %s %s\n", now.Format(timeFormat), r.Pid, r.Syscall, class, logPath(r.Path))
 	if class == policy.ClassDeny || class == policy.ClassOutside {
 		l.missed.add(r.Path)
 	}
@@ -89,7 +91,7 @@ func (l *ProcLog) add(now time.Time, r inner.Record) {
 	var details string
 	switch r.Event {
 	case "exec":
-		details = fmt.Sprintf("%s %s cwd=%s", r.Path, jsonArray(r.Argv), r.Cwd)
+		details = fmt.Sprintf("%s %s cwd=%s", logPath(r.Path), jsonArray(r.Argv), logPath(r.Cwd))
 		if r.Truncated {
 			details += " truncated"
 		}
@@ -107,6 +109,15 @@ func (l *ProcLog) add(now time.Time, r inner.Record) {
 		return
 	}
 	fmt.Fprintf(l.Out, "%s %d %d %s %s\n", now.Format(timeFormat), r.Pid, r.PPid, r.Event, details)
+}
+
+// logPath quotes paths that could break a log line or be mistaken for a quoted
+// one; names come from inside the sandbox and must not be able to forge lines.
+func logPath(p string) string {
+	if strings.HasPrefix(p, `"`) || strings.IndexFunc(p, unicode.IsControl) >= 0 {
+		return strconv.Quote(p)
+	}
+	return p
 }
 
 func jsonArray(ss []string) string {
@@ -134,7 +145,7 @@ func (l *ProcLog) Summary(limit int) string {
 		if i == limit {
 			break
 		}
-		shown = append(shown, fmt.Sprintf("%s ×%d", name, counts[name]))
+		shown = append(shown, fmt.Sprintf("%s ×%d", logPath(name), counts[name]))
 	}
 	more := ""
 	if len(names) > limit {
@@ -185,7 +196,7 @@ func FilesSummary(paths []string, home string, limit int) string {
 		} else if strings.HasPrefix(p, home+"/") {
 			p = "~" + p[len(home):]
 		}
-		shown = append(shown, p)
+		shown = append(shown, logPath(p))
 	}
 	more := ""
 	if len(paths) > limit {
