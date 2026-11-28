@@ -157,15 +157,14 @@ func checkVersion(attr *hcl.Attribute, filename string) error {
 		return fmt.Errorf("%s: version must be a whole number", attr.Range)
 	}
 	bf := v.AsBigFloat()
-	n, acc := bf.Int64()
-	if !bf.IsInt() || acc != 0 {
+	if !bf.IsInt() {
 		return fmt.Errorf("%s: version must be a whole number", attr.Range)
 	}
-	if n < 1 {
+	if bf.Sign() < 1 {
 		return fmt.Errorf("%s: version must be 1 or greater", attr.Range)
 	}
-	if n > CurrentVersion {
-		return fmt.Errorf("%s: version %d needs a newer sbrt", filename, n)
+	if n, acc := bf.Int64(); acc != 0 || n > CurrentVersion {
+		return fmt.Errorf("%s: version %s needs a newer sbrt", filename, bf.Text('f', 0))
 	}
 	return nil
 }
