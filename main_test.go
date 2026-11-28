@@ -229,11 +229,16 @@ func TestProjectTrust(t *testing.T) {
 		}
 	})
 
-	t.Run("no-project skips it", func(t *testing.T) {
+	t.Run("--config skips it", func(t *testing.T) {
 		ta := newTestApp(t, false, "")
 		ta.write(t, projFile(ta), `write = ["."]`)
-		if code := ta.main([]string{"--dry-run", "--no-project", "-r", "."}); code != 0 {
-			t.Errorf("exit %d: %s", code, ta.errOut)
+		global := filepath.Join(ta.home, ".sbrt", "sbrt.hcl")
+		ta.write(t, global, `read = ["."]`)
+		if code := ta.main([]string{"--dry-run", "--config", global}); code != 0 {
+			t.Fatalf("exit %d: %s", code, ta.errOut)
+		}
+		if !strings.Contains(ta.out.String(), "config file: "+global) {
+			t.Errorf("out:\n%s", ta.out)
 		}
 	})
 
@@ -286,21 +291,74 @@ func TestTrustCommands(t *testing.T) {
 	}
 }
 
-func TestConfigFlagAndMerge(t *testing.T) {
-	ta := newTestApp(t, false, "")
-	ta.write(t, filepath.Join(ta.home, ".sbrt", "sbrt.hcl"), `write = ["."]`)
+func TestConfigSelection(t *testing.T) {
+	ta := newTestApp(t, true, "y\n")
+	global := filepath.Join(ta.home, ".sbrt", "sbrt.hcl")
+	proj := filepath.Join(ta.proj, "sbrt.hcl")
 	extra := filepath.Join(ta.home, "extra.hcl")
-	ta.write(t, extra, `env = ["CI=1"]`)
-	if code := ta.main([]string{"--dry-run", "-c", extra, "-e", "CI=2"}); code != 0 {
-		t.Fatalf("exit %d: %s", code, ta.errOut)
+	ta.write(t, global, `read = ["~"]
+write = ["."]
+env = ["CI=global"]`)
+	ta.write(t, extra, `read = ["."]
+env = ["CI=extra"]`)
+
+	dry := func(args ...string) string {
+		t.Helper()
+		ta.out.Reset()
+		ta.errOut.Reset()
+		if code := ta.main(append([]string{"--dry-run"}, args...)); code != 0 {
+			t.Fatalf("%v: exit %d: %s", args, code, ta.errOut)
+		}
+		return ta.out.String()
 	}
-	if !strings.Contains(ta.out.String(), extra) || !strings.Contains(ta.out.String(), "env: CI HOME TMPDIR") {
-		t.Errorf("out:\n%s", ta.out)
+
+	out := dry()
+	if !strings.Contains(out, "config file: "+global) || !strings.Contains(out, "read   "+ta.home) {
+		t.Errorf("global only:\n%s", out)
+	}
+
+	ta.write(t, proj, `write = ["."]`)
+	out = dry()
+	if !strings.Contains(out, "config file: "+proj) || strings.Contains(out, "read   "+ta.home) ||
+		strings.Contains(out, "CI") {
+		t.Errorf("the project file must replace the global one, not add to it:\n%s", out)
+	}
+
+	ta.write(t, filepath.Join(ta.proj, "out", "x"), "")
+	out = dry("-c", extra, "-w", "out", "-e", "CI=flag")
+	if !strings.Contains(out, "config file: "+extra) || !strings.Contains(out, "read   "+ta.proj) ||
+		!strings.Contains(out, "write  "+filepath.Join(ta.proj, "out")) || strings.Contains(out, global) {
+		t.Errorf("--config replaces both, flags add on top:\n%s", out)
+	}
+
+	if code := ta.main([]string{"--dry-run", "-c", extra, "-c", global}); code != exitSetup ||
+		!strings.Contains(ta.errOut.String(), "only one config file") {
+		t.Errorf("second -c: exit %d: %s", code, ta.errOut)
 	}
 
 	ta.write(t, extra, `version = 9`)
 	if code := ta.main([]string{"--dry-run", "-c", extra}); code != exitSetup ||
 		!strings.Contains(ta.errOut.String(), "needs a newer sbrt") {
 		t.Errorf("exit %d: %s", code, ta.errOut)
+	}
+}
+
+func TestEnvFlagBeatsFile(t *testing.T) {
+	ta := newTestApp(t, false, "")
+	ta.write(t, filepath.Join(ta.home, ".sbrt", "sbrt.hcl"), `write = ["."]
+env = ["CI=file"]`)
+	fake := &fakeSandbox{}
+	ta.sandbox = func() (sandbox.Sandbox, error) { return fake, nil }
+	if code := ta.main([]string{"-e", "CI=flag", "true"}); code != 0 {
+		t.Fatalf("exit %d: %s", code, ta.errOut)
+	}
+	found := false
+	for _, kv := range fake.policy.Env {
+		if kv == "CI=flag" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("env: %v", fake.policy.Env)
 	}
 }

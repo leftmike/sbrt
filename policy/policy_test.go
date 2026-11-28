@@ -198,7 +198,7 @@ func TestResolveMasks(t *testing.T) {
 	tr := newTree(t)
 	proj := filepath.Join(tr.proj, "sbrt.hcl")
 	global := filepath.Join(tr.home, ".sbrt/sbrt.hcl")
-	cfg := &config.Config{Read: entries("~"), Write: entries("."), Files: []string{global, proj}}
+	cfg := &config.Config{Read: entries("~"), Write: entries("."), File: proj}
 	p := tr.resolve(t, cfg)
 	var got []string
 	for _, m := range p.Masks {
@@ -209,12 +209,12 @@ func TestResolveMasks(t *testing.T) {
 	}
 
 	os.WriteFile(global, nil, 0o644)
-	p = tr.resolve(t, cfg)
-	if len(p.Masks) != 2 {
+	p = tr.resolve(t, &config.Config{Read: entries("~"), Write: entries("."), File: global})
+	if len(p.Masks) != 1 || p.Masks[0].Path != filepath.Join(tr.home, ".sbrt") {
 		t.Errorf("a file inside a masked dir needs no mask of its own: %+v", p.Masks)
 	}
 
-	p = tr.resolve(t, &config.Config{Write: entries("."), Files: []string{global, proj}})
+	p = tr.resolve(t, &config.Config{Write: entries("."), File: proj})
 	if len(p.Masks) != 1 || p.Masks[0].Path != proj || p.Masks[0].Dir {
 		t.Errorf("only visible paths are masked: %+v", p.Masks)
 	}

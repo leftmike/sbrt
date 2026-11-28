@@ -37,8 +37,7 @@ Run flags:
   -e, --env NAME[=VALUE]   pass through or set an environment variable
   -a, --allow-net PATTERN  allow network access to HOST[:PORT]
   -x, --deny-net PATTERN   deny network access to HOST[:PORT]
-  -c, --config FILE        load an extra config file (repeatable)
-      --no-project         don't load ./sbrt.hcl
+  -c, --config FILE        use this config file instead of ./sbrt.hcl or ~/.sbrt/sbrt.hcl
       --dry-run            print the resolved policy and bwrap command
   -v                       verbose
 `
@@ -128,12 +127,15 @@ func (l listFlag) Set(v string) error {
 	return nil
 }
 
-type stringsFlag []string
+type onceFlag string
 
-func (s *stringsFlag) String() string { return "" }
+func (s *onceFlag) String() string { return string(*s) }
 
-func (s *stringsFlag) Set(v string) error {
-	*s = append(*s, v)
+func (s *onceFlag) Set(v string) error {
+	if *s != "" {
+		return errors.New("only one config file can be given")
+	}
+	*s = onceFlag(v)
 	return nil
 }
 
@@ -170,10 +172,9 @@ func (a *app) cmdRun(args []string) (int, error) {
 		set.Var(listFlag{f.short, f.dst}, f.short, "")
 		set.Var(listFlag{f.long, f.dst}, f.long, "")
 	}
-	var configs stringsFlag
-	set.Var(&configs, "c", "")
-	set.Var(&configs, "config", "")
-	noProject := set.Bool("no-project", false, "")
+	var configPath onceFlag
+	set.Var(&configPath, "c", "")
+	set.Var(&configPath, "config", "")
 	dryRun := set.Bool("dry-run", false, "")
 	verbose := set.Bool("v", false, "")
 	if err := set.Parse(args); err != nil {
@@ -185,44 +186,17 @@ func (a *app) cmdRun(args []string) (int, error) {
 		return 0, errors.New("no command given")
 	}
 
-	cfg := &config.Config{}
-	loaded := false
-
-	global := config.GlobalPath(a.home)
-	if exists(global) {
-		c, err := config.LoadFile(global)
-		if err != nil {
-			return 0, err
+	cfg, err := a.loadConfig(string(configPath))
+	if err != nil {
+		return 0, err
+	}
+	if cfg == nil {
+		if len(flags.Read)+len(flags.Write) == 0 {
+			return 0, fmt.Errorf("no config found at %s; run 'sbrt init'", config.GlobalPath(a.home))
 		}
-		cfg.Merge(c)
-		loaded = true
+		cfg = &config.Config{}
 	}
-
-	if !*noProject {
-		proj := filepath.Join(a.cwd, config.FileName)
-		if exists(proj) {
-			c, err := a.loadProject(proj)
-			if err != nil {
-				return 0, err
-			}
-			cfg.Merge(c)
-			loaded = true
-		}
-	}
-
-	for _, path := range configs {
-		c, err := config.LoadFile(a.abs(path))
-		if err != nil {
-			return 0, err
-		}
-		cfg.Merge(c)
-		loaded = true
-	}
-
-	if !loaded && len(flags.Read)+len(flags.Write) == 0 {
-		return 0, fmt.Errorf("no config found at %s; run 'sbrt init'", global)
-	}
-	cfg.Merge(flags)
+	cfg.Add(flags)
 
 	p, err := policy.Resolve(policy.Input{
 		Config:  cfg,
@@ -281,6 +255,21 @@ func (a *app) cmdRun(args []string) (int, error) {
 	return code, err
 }
 
+func (a *app) loadConfig(explicit string) (*config.Config, error) {
+	if explicit != "" {
+		return config.LoadFile(a.abs(explicit))
+	}
+	proj := filepath.Join(a.cwd, config.FileName)
+	if exists(proj) {
+		return a.loadProject(proj)
+	}
+	global := config.GlobalPath(a.home)
+	if exists(global) {
+		return config.LoadFile(global)
+	}
+	return nil, nil
+}
+
 func (a *app) loadProject(path string) (*config.Config, error) {
 	key, err := filepath.EvalSymlinks(path)
 	if err != nil {
@@ -303,7 +292,8 @@ func (a *app) loadProject(path string) (*config.Config, error) {
 		return cfg, nil
 	}
 	if !a.isTTY() {
-		return nil, fmt.Errorf("%s is not trusted; run 'sbrt trust' to approve it, or use --no-project", key)
+		return nil, fmt.Errorf("%s is not trusted; run 'sbrt trust' to approve it, or use --config %s",
+			key, config.GlobalPath(a.home))
 	}
 	trust.Describe(a.stderr, key, status, old, content, cfg, a.home, filepath.Dir(key))
 	if !trust.Ask(a.stdin, a.stderr, "Trust ./"+config.FileName+"?") {
@@ -318,13 +308,11 @@ func (a *app) loadProject(path string) (*config.Config, error) {
 
 func (a *app) printPolicy(cfg *config.Config, p *policy.Policy, verbose bool) error {
 	w := a.stdout
-	fmt.Fprintln(w, "config files:")
-	if len(cfg.Files) == 0 {
-		fmt.Fprintln(w, "  (none)")
+	file := cfg.File
+	if file == "" {
+		file = "(none; flags only)"
 	}
-	for _, f := range cfg.Files {
-		fmt.Fprintf(w, "  %s\n", f)
-	}
+	fmt.Fprintf(w, "config file: %s\n", file)
 
 	fmt.Fprintln(w, "\nfilesystem:")
 	for _, r := range p.Rules {

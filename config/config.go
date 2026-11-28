@@ -27,17 +27,16 @@ type Config struct {
 	Env     []Entry
 	Allow   []Entry
 	DenyNet []Entry
-	Files   []string
+	File    string
 }
 
-func (c *Config) Merge(o *Config) {
+func (c *Config) Add(o *Config) {
 	c.Read = append(c.Read, o.Read...)
 	c.Write = append(c.Write, o.Write...)
 	c.Deny = append(c.Deny, o.Deny...)
 	c.Env = append(c.Env, o.Env...)
 	c.Allow = append(c.Allow, o.Allow...)
 	c.DenyNet = append(c.DenyNet, o.DenyNet...)
-	c.Files = append(c.Files, o.Files...)
 }
 
 func Dir(home string) string {
@@ -103,7 +102,7 @@ func Parse(src []byte, filename string) (*Config, error) {
 		return nil, diags
 	}
 
-	cfg := &Config{Files: []string{filename}}
+	cfg := &Config{File: filename}
 	lists := []struct {
 		name string
 		dst  *[]Entry

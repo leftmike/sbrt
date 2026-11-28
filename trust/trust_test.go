@@ -62,10 +62,11 @@ func TestSummary(t *testing.T) {
 	cfg, err := config.Parse([]byte(`
 read  = ["~", "docs", "/etc/x"]
 write = [".", "build", "~/.cache"]
-deny  = ["~/.ssh"]
+deny  = ["~/.ssh", ".env"]
 env   = ["TOKEN", "CI=1"]
 network {
   allow = ["evil.com"]
+  deny  = ["gist.evil.com"]
 }
 `), "sbrt.hcl")
 	if err != nil {
@@ -73,20 +74,26 @@ network {
 	}
 	got := Summary(cfg, "/h", "/h/p")
 	for _, want := range []string{
-		"read  /h ", "read  /etc/x", "write /h/.cache", "passes TOKEN", "sets CI=1", "allow evil.com",
+		" ! read  /h   (outside the project)",
+		" ! read  /etc/x   (outside the project)",
+		" ! write /h/.cache   (outside the project)",
+		"   read  /h/p/docs\n",
+		"   write /h/p\n",
+		"   write /h/p/build\n",
+		"   deny  /h/.ssh\n",
+		"   deny  /h/p/.env\n",
+		" ! env   passes TOKEN",
+		" ! env   sets CI=1",
+		" ! allow evil.com",
+		"   deny  gist.evil.com (network)",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("summary missing %q:\n%s", want, got)
 		}
 	}
-	for _, unwanted := range []string{"docs", "build", ".ssh", "/h/p "} {
-		if strings.Contains(got, unwanted) {
-			t.Errorf("summary should not mention %q:\n%s", unwanted, got)
-		}
-	}
 
-	empty, _ := config.Parse([]byte(`write = ["."]`), "sbrt.hcl")
-	if !strings.Contains(Summary(empty, "/h", "/h/p"), "no paths outside") {
+	empty, _ := config.Parse([]byte(``), "sbrt.hcl")
+	if !strings.Contains(Summary(empty, "/h", "/h/p"), "(nothing)") {
 		t.Error("empty summary")
 	}
 }

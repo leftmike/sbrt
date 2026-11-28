@@ -50,12 +50,14 @@ network {
 		{values(cfg.Env), []string{"PATH", "CI=1"}},
 		{values(cfg.Allow), []string{"github.com:443"}},
 		{values(cfg.DenyNet), []string{"gist.github.com"}},
-		{cfg.Files, []string{"/x/sbrt.hcl"}},
 	}
 	for i, c := range checks {
 		if !eq(c.got, c.want) {
 			t.Errorf("check %d: got %v, want %v", i, c.got, c.want)
 		}
+	}
+	if cfg.File != "/x/sbrt.hcl" {
+		t.Errorf("file: got %q", cfg.File)
 	}
 	if cfg.Read[1].Origin != "/x/sbrt.hcl:3" {
 		t.Errorf("origin: got %q", cfg.Read[1].Origin)
@@ -107,13 +109,12 @@ func TestParseErrors(t *testing.T) {
 	}
 }
 
-func TestMerge(t *testing.T) {
-	a := &Config{Read: []Entry{{Value: "/a"}}, Files: []string{"a"}}
-	b := &Config{Read: []Entry{{Value: "/b"}}, Env: []Entry{{Value: "X"}}, Files: []string{"b"}}
-	a.Merge(b)
-	if !eq(values(a.Read), []string{"/a", "/b"}) || !eq(a.Files, []string{"a", "b"}) ||
-		len(a.Env) != 1 {
-		t.Errorf("bad merge: %+v", a)
+func TestAdd(t *testing.T) {
+	a := &Config{Read: []Entry{{Value: "/a"}}, File: "a"}
+	b := &Config{Read: []Entry{{Value: "/b"}}, Env: []Entry{{Value: "X"}}}
+	a.Add(b)
+	if !eq(values(a.Read), []string{"/a", "/b"}) || a.File != "a" || len(a.Env) != 1 {
+		t.Errorf("bad add: %+v", a)
 	}
 }
 

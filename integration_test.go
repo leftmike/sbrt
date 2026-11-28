@@ -117,10 +117,7 @@ func (se *sandboxEnv) sh(t *testing.T, script string, flags ...string) (string, 
 
 func TestSandboxFilesystem(t *testing.T) {
 	se := newSandboxEnv(t)
-	se.write(t, filepath.Join(se.home, ".sbrt", "extra.hcl"),
-		`read = ["~/secrets/public.pem", ".git/hooks"]
-deny = ["~/secrets", ".env"]`)
-	flags := []string{"-c", filepath.Join(se.home, ".sbrt", "extra.hcl")}
+	flags := []string{"-r", "~/secrets/public.pem", "-r", ".git/hooks", "-d", "~/secrets", "-d", ".env"}
 
 	cases := []struct {
 		name, script, want string
@@ -179,17 +176,30 @@ func TestSandboxUngrantedHomeAndCwd(t *testing.T) {
 
 func TestSandboxProjectConfigMasked(t *testing.T) {
 	se := newSandboxEnv(t)
-	se.write(t, filepath.Join(se.proj, "sbrt.hcl"), `env = ["CI=1"]`)
+	if out, err := se.sbrt("init", "-o", "sbrt.hcl"); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	path := filepath.Join(se.proj, "sbrt.hcl")
+	tmpl, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := strings.Replace(string(tmpl), `  "~",`+"\n", "", 1)
+	content = strings.Replace(content, "env = [\n", "env = [\n  \"CI=1\",\n", 1)
+	se.write(t, path, content)
 	if out, err := se.sbrt("trust", "--yes"); err != nil {
 		t.Fatalf("trust: %v\n%s", err, out)
 	}
-	out, _ := se.sh(t, `echo "CI=$CI"; cat sbrt.hcl 2>&1; echo 'env = ["X=1"]' > sbrt.hcl 2>&1`)
-	for _, want := range []string{"CI=1", "Permission denied"} {
+	out, _ := se.sh(t, `echo "CI=$CI"; cat ~/notes 2>&1; cat sbrt.hcl 2>&1; echo 'env = ["X=1"]' > sbrt.hcl 2>&1`)
+	for _, want := range []string{"CI=1", "No such file", "Permission denied"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
 	}
-	if b, _ := os.ReadFile(filepath.Join(se.proj, "sbrt.hcl")); string(b) != `env = ["CI=1"]` {
+	if strings.Contains(out, "notes\n") {
+		t.Errorf("the project config dropped ~, so the global config's home grant must not apply:\n%s", out)
+	}
+	if b, _ := os.ReadFile(path); string(b) != content {
 		t.Errorf("the agent changed sbrt.hcl: %q", b)
 	}
 }

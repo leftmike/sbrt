@@ -12,12 +12,21 @@ import (
 
 func Summary(cfg *config.Config, home, projectDir string) string {
 	var lines []string
+	add := func(risky bool, format string, args ...any) {
+		mark := "   "
+		if risky {
+			mark = " ! "
+		}
+		lines = append(lines, mark+fmt.Sprintf(format, args...))
+	}
 	paths := []struct {
 		label   string
 		entries []config.Entry
+		grant   bool
 	}{
-		{"read ", cfg.Read},
-		{"write", cfg.Write},
+		{"read ", cfg.Read, true},
+		{"write", cfg.Write, true},
+		{"deny ", cfg.Deny, false},
 	}
 	for _, p := range paths {
 		for _, e := range p.entries {
@@ -25,24 +34,29 @@ func Summary(cfg *config.Config, home, projectDir string) string {
 			if err != nil {
 				abs = e.Value
 			}
-			if abs == projectDir || strings.HasPrefix(abs, projectDir+"/") {
-				continue
+			outside := abs != projectDir && !strings.HasPrefix(abs, projectDir+"/")
+			if p.grant && outside {
+				add(true, "%s %s   (outside the project)", p.label, abs)
+			} else {
+				add(false, "%s %s", p.label, abs)
 			}
-			lines = append(lines, fmt.Sprintf("  ! %s %s   (outside the project)", p.label, abs))
 		}
 	}
 	for _, e := range cfg.Env {
 		if _, _, ok := strings.Cut(e.Value, "="); ok {
-			lines = append(lines, fmt.Sprintf("  ! env   sets %s", e.Value))
+			add(true, "env   sets %s", e.Value)
 		} else {
-			lines = append(lines, fmt.Sprintf("  ! env   passes %s", e.Value))
+			add(true, "env   passes %s", e.Value)
 		}
 	}
 	for _, e := range cfg.Allow {
-		lines = append(lines, fmt.Sprintf("  ! allow %s", e.Value))
+		add(true, "allow %s", e.Value)
+	}
+	for _, e := range cfg.DenyNet {
+		add(false, "deny  %s (network)", e.Value)
 	}
 	if len(lines) == 0 {
-		return "  (no paths outside the project, env vars or network access)\n"
+		return "   (nothing)\n"
 	}
 	return strings.Join(lines, "\n") + "\n"
 }
@@ -98,7 +112,7 @@ func Describe(w io.Writer, path string, status Status, old string, content []byt
 	} else {
 		fmt.Fprintf(w, "%s has not been trusted before.\n\n", path)
 	}
-	fmt.Fprintf(w, "It grants:\n%s\n", Summary(cfg, home, projectDir))
+	fmt.Fprintf(w, "It replaces your global config for this directory and grants:\n%s\n", Summary(cfg, home, projectDir))
 }
 
 func Ask(r io.Reader, w io.Writer, question string) bool {

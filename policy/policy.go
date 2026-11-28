@@ -233,7 +233,10 @@ func (p *Policy) resolvePlaceholders() {
 }
 
 func (p *Policy) resolveMasks(cfg *config.Config) {
-	candidates := append([]string{config.Dir(p.Home)}, cfg.Files...)
+	candidates := []string{config.Dir(p.Home)}
+	if cfg.File != "" {
+		candidates = append(candidates, cfg.File)
+	}
 	seen := map[string]bool{}
 	for _, path := range candidates {
 		path = filepath.Clean(path)
