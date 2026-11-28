@@ -15,8 +15,6 @@ var reservedEnv = map[string]bool{
 	"HTTPS_PROXY":        true,
 	"http_proxy":         true,
 	"https_proxy":        true,
-	"ALL_PROXY":          true,
-	"all_proxy":          true,
 	"NO_PROXY":           true,
 	"no_proxy":           true,
 	"NODE_USE_ENV_PROXY": true,
