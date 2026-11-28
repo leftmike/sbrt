@@ -145,3 +145,41 @@ func TestInitTemplate(t *testing.T) {
 		t.Errorf("template should set version explicitly")
 	}
 }
+
+func TestInitTemplateNothingExists(t *testing.T) {
+	src := InitTemplate("linux", func(string) bool { return false })
+	cfg, err := Parse([]byte(src), "init.hcl")
+	if err != nil {
+		t.Fatalf("template does not parse: %v\n%s", err, src)
+	}
+	if !eq(values(cfg.Read), []string{"~"}) {
+		t.Errorf("read should hold only ~ when no system path exists: %v", values(cfg.Read))
+	}
+	if !eq(values(cfg.Deny), homeSecrets) {
+		t.Errorf("the secret deny list must be written even for missing paths: %v", values(cfg.Deny))
+	}
+	if !strings.Contains(src, `remove "~"`) {
+		t.Errorf("template should say how to drop the home grant:\n%s", src)
+	}
+}
+
+func TestInitTemplateOnlyCandidates(t *testing.T) {
+	src := InitTemplate("linux", func(string) bool { return true })
+	cfg, err := Parse([]byte(src), "init.hcl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := append(append([]string{}, systemCandidates["linux"]...), "~")
+	if !eq(values(cfg.Read), want) {
+		t.Errorf("read: %v, want %v", values(cfg.Read), want)
+	}
+
+	src = InitTemplate("plan9", func(string) bool { return true })
+	cfg, err = Parse([]byte(src), "init.hcl")
+	if err != nil {
+		t.Fatalf("template for an OS without candidates does not parse: %v", err)
+	}
+	if !eq(values(cfg.Read), []string{"~"}) {
+		t.Errorf("an OS without candidates gets no system paths: %v", values(cfg.Read))
+	}
+}

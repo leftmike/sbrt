@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/leftmike/sbrt/config"
 	"github.com/leftmike/sbrt/policy"
 	"github.com/leftmike/sbrt/sandbox"
 )
@@ -234,5 +235,60 @@ env = ["CI=file"]`)
 	}
 	if !found {
 		t.Errorf("env: %v", fake.policy.Env)
+	}
+}
+
+func TestInitRefusesOverwrite(t *testing.T) {
+	ta := newTestApp(t)
+	global := filepath.Join(ta.home, ".sbrt", "sbrt.hcl")
+	other := filepath.Join(ta.proj, "agent.hcl")
+	for _, c := range []struct {
+		path string
+		args []string
+	}{
+		{global, []string{"init"}},
+		{other, []string{"init", "-o", "agent.hcl"}},
+	} {
+		ta.write(t, c.path, "mine\n")
+		ta.errOut.Reset()
+		if code := ta.main(c.args); code != exitSetup {
+			t.Errorf("%v: exit %d, want %d", c.args, code, exitSetup)
+		}
+		if !strings.Contains(ta.errOut.String(), c.path+" already exists; use --force") {
+			t.Errorf("%v: stderr %q", c.args, ta.errOut)
+		}
+		if b, _ := os.ReadFile(c.path); string(b) != "mine\n" {
+			t.Errorf("%v: refused init changed the file: %q", c.args, b)
+		}
+
+		if code := ta.main(append(c.args, "--force")); code != 0 {
+			t.Fatalf("%v --force: exit %d: %s", c.args, code, ta.errOut)
+		}
+		b, _ := os.ReadFile(c.path)
+		if _, err := config.Parse(b, c.path); err != nil || strings.Contains(string(b), "mine") {
+			t.Errorf("%v --force should replace the file with the template: %v\n%s", c.args, err, b)
+		}
+	}
+
+	if code := ta.main([]string{"init", "extra"}); code != exitSetup ||
+		!strings.Contains(ta.errOut.String(), `unexpected argument "extra"`) {
+		t.Errorf("unexpected argument: exit %d: %s", code, ta.errOut)
+	}
+}
+
+func TestInitStdoutRoundTrips(t *testing.T) {
+	ta := newTestApp(t)
+	if code := ta.main([]string{"init", "-o", "-"}); code != 0 {
+		t.Fatalf("exit %d: %s", code, ta.errOut)
+	}
+	cfg, err := config.Parse([]byte(ta.out.String()), "stdout")
+	if err != nil {
+		t.Fatalf("init -o - output does not parse: %v", err)
+	}
+	if len(cfg.Write) != 1 || cfg.Write[0].Value != "." {
+		t.Errorf("write: %+v", cfg.Write)
+	}
+	if _, err := os.Stat(filepath.Join(ta.home, ".sbrt")); err == nil {
+		t.Error("init -o - must not create ~/.sbrt")
 	}
 }
