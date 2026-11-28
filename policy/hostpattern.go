@@ -38,7 +38,7 @@ func ParseHostPattern(s string) (HostPattern, error) {
 	if host == "" {
 		return p, fmt.Errorf("%q: empty host", s)
 	}
-	if host == "*" {
+	if host == "*" || host == "*." {
 		p.anyHost = true
 		return p, nil
 	}
@@ -149,6 +149,11 @@ func (p HostPattern) Match(host string, addr netip.Addr, port int) bool {
 		return false
 	}
 	hl := strings.Split(host, ".")
+	for _, l := range hl {
+		if l == "" {
+			return false
+		}
+	}
 	if p.multi {
 		if len(hl) < len(p.labels)+1 {
 			return false
