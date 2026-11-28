@@ -342,7 +342,7 @@ func (a *app) printPolicy(cfg *config.Config, p *policy.Policy, verbose bool) er
 	}
 
 	fmt.Fprintln(w, "\nbwrap command:")
-	args, err := sandbox.BwrapArgs(p, sandbox.Options{Self: a.self, StatusFD: 3})
+	args, err := sandbox.BwrapArgs(p, sandbox.Options{Self: a.self, StatusFD: 3, SeccompFD: 4})
 	if err != nil {
 		return err
 	}

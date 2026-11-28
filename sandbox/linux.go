@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -91,7 +92,11 @@ func foreground(f *os.File) bool {
 
 func (b *bwrap) Run(ctx context.Context, p *policy.Policy, px ProxyEndpoint) (int, error) {
 	jobControl := foreground(b.stdio[0])
-	args, err := BwrapArgs(p, Options{Self: b.self, StatusFD: 3, JobControl: jobControl})
+	args, err := BwrapArgs(p, Options{Self: b.self, StatusFD: 3, SeccompFD: 4, JobControl: jobControl})
+	if err != nil {
+		return 0, err
+	}
+	filter, err := SeccompProgram(runtime.GOARCH)
 	if err != nil {
 		return 0, err
 	}
@@ -101,7 +106,12 @@ func (b *bwrap) Run(ctx context.Context, p *policy.Policy, px ProxyEndpoint) (in
 		return 0, err
 	}
 	defer pr.Close()
-	extra := []*os.File{pw}
+	seccompR, err := seccompPipe(filter)
+	if err != nil {
+		pw.Close()
+		return 0, err
+	}
+	extra := []*os.File{pw, seccompR}
 
 	var stoppedR, resumeW *os.File
 	if jobControl {
@@ -193,6 +203,19 @@ loop:
 		return 128 + int(ws.Signal()), nil
 	}
 	return 0, &SetupError{Status: ee.ExitCode(), Hints: userNSHints()}
+}
+
+func seccompPipe(filter []byte) (*os.File, error) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	defer w.Close()
+	if _, err := w.Write(filter); err != nil {
+		r.Close()
+		return nil, err
+	}
+	return r, nil
 }
 
 func (b *bwrap) relayJobControl(stopped, resume *os.File) {

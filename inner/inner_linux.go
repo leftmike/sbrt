@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	StoppedFD = 4
-	ResumeFD  = 5
+	StoppedFD = 5
+	ResumeFD  = 6
 
 	Stopped          = 's'
 	ResumeForeground = 'f'

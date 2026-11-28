@@ -1,10 +1,13 @@
 bwrap \
     --unshare-all \
+    --unshare-user \
+    --disable-userns \
     --die-with-parent \
     --as-pid-1 \
     --cap-drop ALL \
     --clearenv \
     --json-status-fd 3 \
+    --seccomp 4 \
     --setenv HOME '…' \
     --setenv PATH '…' \
     --setenv SECRET '…' \

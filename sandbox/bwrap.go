@@ -17,6 +17,7 @@ const (
 type Options struct {
 	Self       string
 	StatusFD   int
+	SeccompFD  int
 	JobControl bool
 }
 
@@ -38,9 +39,13 @@ func BwrapArgs(p *policy.Policy, opts Options) ([]string, error) {
 		return nil, fmt.Errorf("%s: granting %s covers %s, which is reserved for sbrt", r.Origin, r.Path, InnerDir)
 	}
 
-	args := []string{"--unshare-all", "--die-with-parent", "--as-pid-1", "--cap-drop", "ALL", "--clearenv"}
+	args := []string{"--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--as-pid-1",
+		"--cap-drop", "ALL", "--clearenv"}
 	if opts.StatusFD > 0 {
 		args = append(args, "--json-status-fd", strconv.Itoa(opts.StatusFD))
+	}
+	if opts.SeccompFD > 0 {
+		args = append(args, "--seccomp", strconv.Itoa(opts.SeccompFD))
 	}
 	for _, kv := range p.Env {
 		k, v, _ := strings.Cut(kv, "=")

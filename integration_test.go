@@ -299,3 +299,45 @@ func TestSandboxInteractiveShell(t *testing.T) {
 		t.Errorf("output:\n%s", out.String())
 	}
 }
+
+const probeScript = `
+import ctypes, errno, os, platform
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_ulong, ctypes.c_void_p]
+nr = {"x86_64": (16, 101, 310), "aarch64": (29, 117, 270)}[platform.machine()]
+def call(*args):
+    return "ok" if libc.syscall(*args) != -1 else errno.errorcode[ctypes.get_errno()]
+c = ctypes.c_char(b"x")
+print("seccomp", [l.split()[1] for l in open("/proc/self/status") if l.startswith("Seccomp:")][0])
+print("tiocsti", call(nr[0], 0, 0x5412, ctypes.addressof(c)))
+print("tiocsti-high", call(nr[0], 0, (1 << 32) | 0x5412, ctypes.addressof(c)))
+print("tioclinux", call(nr[0], 0, 0x541c, ctypes.addressof(c)))
+print("tiocgwinsz", call(nr[0], 0, 0x5413, ctypes.addressof(ctypes.create_string_buffer(8))))
+print("ptrace", call(nr[1], 0, 0, None))
+print("process_vm_readv", call(nr[2], os.getpid(), 0, None))
+try:
+    os.unshare(os.CLONE_NEWUSER)
+    print("userns ok")
+except OSError as e:
+    print("userns", errno.errorcode[e.errno])
+`
+
+func TestSandboxSeccomp(t *testing.T) {
+	se := newSandboxEnv(t)
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+	se.write(t, filepath.Join(se.proj, "probe.py"), probeScript)
+	out, err := se.sbrt("--", "python3", "probe.py")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"seccomp 2", "tiocsti EPERM", "tiocsti-high EPERM", "tioclinux EPERM", "tiocgwinsz ENOTTY",
+		"ptrace EPERM", "process_vm_readv EPERM", "userns ENOSPC",
+	} {
+		if !strings.Contains(out, want+"\n") {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+}

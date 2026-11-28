@@ -55,7 +55,7 @@ func TestBwrapArgs(t *testing.T) {
 		Cwd:     "/work/x",
 		Command: []string{"sh", "-c", "echo 'hi'"},
 	}
-	args, err := BwrapArgs(p, Options{Self: "/opt/sbrt", StatusFD: 3})
+	args, err := BwrapArgs(p, Options{Self: "/opt/sbrt", StatusFD: 3, SeccompFD: 4})
 	if err != nil {
 		t.Fatal(err)
 	}
