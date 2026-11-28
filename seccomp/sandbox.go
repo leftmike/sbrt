@@ -9,6 +9,7 @@ const (
 	bpfLdAbsW = 0x20
 	bpfJeqK   = 0x15
 	bpfJgeK   = 0x35
+	bpfJsetK  = 0x45
 	bpfRetK   = 0x06
 
 	seccompRetAllow = 0x7fff0000
@@ -19,6 +20,7 @@ const (
 	// Offsets into struct seccomp_data.
 	offNr         = 0
 	offArch       = 4
+	offArg0Low    = 16
 	offArg1Low    = 24
 	x32SyscallBit = 0x40000000
 

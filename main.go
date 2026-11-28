@@ -15,11 +15,11 @@ import (
 	"golang.org/x/term"
 
 	"github.com/leftmike/sbrt/config"
-	"github.com/leftmike/sbrt/filelog"
 	"github.com/leftmike/sbrt/inner"
 	"github.com/leftmike/sbrt/policy"
 	"github.com/leftmike/sbrt/proxy"
 	"github.com/leftmike/sbrt/sandbox"
+	"github.com/leftmike/sbrt/tracelog"
 	"github.com/leftmike/sbrt/trust"
 )
 
@@ -40,6 +40,7 @@ Run flags:
   -x, --deny-net PATTERN   deny network access to HOST[:PORT]
   -c, --config FILE        use this config file instead of ./sbrt.hcl or ~/.sbrt/sbrt.hcl
       --log-files FILE     log every path the command tries to use
+      --log-procs FILE     log the processes the command forks, execs and signals
       --dry-run            print the resolved policy and bwrap command
   -v                       verbose
 `
@@ -183,6 +184,7 @@ func (a *app) cmdRun(args []string) (int, error) {
 	dryRun := set.Bool("dry-run", false, "")
 	verbose := set.Bool("v", false, "")
 	logFiles := set.String("log-files", "", "")
+	logProcs := set.String("log-procs", "", "")
 	if err := set.Parse(args); err != nil {
 		return 0, err
 	}
@@ -252,20 +254,55 @@ func (a *app) cmdRun(args []string) (int, error) {
 		defer prx.Close()
 	}
 
-	var fl *filelog.Logger
+	opened := map[string]io.Writer{}
+	openLog := func(name string) (io.Writer, error) {
+		path := a.abs(name)
+		if w, ok := opened[path]; ok {
+			return w, nil
+		}
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		if err != nil {
+			return nil, err
+		}
+		w := &tracelog.LockedWriter{W: f}
+		opened[path] = w
+		return w, nil
+	}
+	defer func() {
+		for _, w := range opened {
+			w.(*tracelog.LockedWriter).W.(*os.File).Close()
+		}
+	}()
+	var fl *tracelog.FileLog
+	var pl *tracelog.ProcLog
 	if *logFiles != "" {
-		f, err := os.OpenFile(a.abs(*logFiles), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		w, err := openLog(*logFiles)
 		if err != nil {
 			return 0, err
 		}
-		defer f.Close()
-		fl = &filelog.Logger{Policy: p, Out: f}
-		ro.TraceFiles = fl.Consume
+		fl = &tracelog.FileLog{Policy: p, Out: w}
+		ro.TraceFiles = true
+	}
+	if *logProcs != "" {
+		w, err := openLog(*logProcs)
+		if err != nil {
+			return 0, err
+		}
+		pl = &tracelog.ProcLog{Out: w}
+		ro.TraceProcs = true
+	}
+	if fl != nil || pl != nil {
+		ro.Trace = func(r io.Reader) { tracelog.Consume(r, fl, pl, nil) }
 	}
 
 	code, err := sb.Run(context.Background(), p, ro)
 	if fl != nil {
-		if s := filelog.Summary(fl.Missed(), a.home, 5); s != "" {
+		if s := tracelog.FilesSummary(fl.Missed(), a.home, 5); s != "" {
+			fmt.Fprintln(a.stderr, s)
+		}
+	}
+	if pl != nil {
+		if s := pl.Summary(5); s != "" {
 			fmt.Fprintln(a.stderr, s)
 		}
 	}

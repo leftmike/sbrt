@@ -21,6 +21,7 @@ type Options struct {
 	SeccompFD   int
 	JobControl  bool
 	TraceFiles  bool
+	TraceProcs  bool
 	ProxySocket string
 }
 
@@ -115,6 +116,9 @@ func BwrapArgs(p *policy.Policy, opts Options) ([]string, error) {
 	}
 	if opts.TraceFiles {
 		args = append(args, "--trace-files")
+	}
+	if opts.TraceProcs {
+		args = append(args, "--trace-procs")
 	}
 	if opts.ProxySocket != "" {
 		args = append(args, "--proxy", inner.ProxySocket)

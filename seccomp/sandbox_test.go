@@ -44,6 +44,12 @@ func runBPF(t *testing.T, prog []byte, d seccompData) uint32 {
 			} else {
 				pc += jf
 			}
+		case bpfJsetK:
+			if acc&k != 0 {
+				pc += jt
+			} else {
+				pc += jf
+			}
 		case bpfRetK:
 			return k
 		default:

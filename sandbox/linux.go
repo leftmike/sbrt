@@ -92,12 +92,13 @@ func foreground(f *os.File) bool {
 }
 
 func (b *bwrap) Run(ctx context.Context, p *policy.Policy, ro RunOptions) (int, error) {
-	if ro.TraceFiles != nil && !kernelAtLeast(5, 5) {
-		return 0, errors.New("--log-files needs Linux 5.5 or newer (seccomp user notification)")
+	tracing := ro.Trace != nil && (ro.TraceFiles || ro.TraceProcs)
+	if tracing && !kernelAtLeast(5, 5) {
+		return 0, errors.New("--log-files and --log-procs need Linux 5.5 or newer (seccomp user notification)")
 	}
 	jobControl := foreground(b.stdio[0])
 	args, err := BwrapArgs(p, Options{Self: b.self, StatusFD: 3, SeccompFD: 4, JobControl: jobControl,
-		TraceFiles: ro.TraceFiles != nil, ProxySocket: ro.Proxy.Socket})
+		TraceFiles: tracing && ro.TraceFiles, TraceProcs: tracing && ro.TraceProcs, ProxySocket: ro.Proxy.Socket})
 	if err != nil {
 		return 0, err
 	}
@@ -134,7 +135,7 @@ func (b *bwrap) Run(ctx context.Context, p *policy.Policy, ro RunOptions) (int, 
 	}
 
 	logDone := make(chan struct{})
-	if ro.TraceFiles != nil {
+	if tracing {
 		logR, logW, err := os.Pipe()
 		if err != nil {
 			return 0, err
@@ -146,7 +147,7 @@ func (b *bwrap) Run(ctx context.Context, p *policy.Policy, ro RunOptions) (int, 
 		go func() {
 			defer close(logDone)
 			defer logR.Close()
-			ro.TraceFiles(logR)
+			ro.Trace(logR)
 		}()
 	} else {
 		close(logDone)

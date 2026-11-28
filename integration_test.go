@@ -480,3 +480,103 @@ func TestSandboxLogFilesIOUring(t *testing.T) {
 		t.Errorf("io_uring_setup must fail while logging:\n%s", out)
 	}
 }
+
+func TestSandboxLogProcs(t *testing.T) {
+	se := newSandboxEnv(t)
+	logPath := filepath.Join(se.proj, "procs.log")
+	script := `PATH=/usr/bin:/bin; ls > /dev/null; (exit 3); sleep 10 & kill $!; wait; exit 5`
+	out, code := se.sh(t, script, "--log-procs", logPath)
+	if code != 5 {
+		t.Errorf("exit %d, want 5\n%s", code, out)
+	}
+	if !strings.Contains(out, "sbrt: ran ") {
+		t.Errorf("summary missing:\n%s", out)
+	}
+	fi, err := os.Stat(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("log mode %v, want 0600", fi.Mode().Perm())
+	}
+
+	b, _ := os.ReadFile(logPath)
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	var shPid string
+	for _, l := range lines {
+		f := strings.Fields(l)
+		if len(f) > 4 && f[3] == "exec" && f[4] == "/usr/bin/sh" {
+			shPid = f[1]
+		}
+	}
+	if shPid == "" {
+		t.Fatalf("no exec of sh:\n%s", b)
+	}
+	log := string(b)
+	for _, want := range []string{
+		" " + shPid + " 1 exec /usr/bin/sh [\"sh\",\"-c\",\"" + script + "\"] cwd=" + se.proj + "\n",
+		" " + shPid + " exec /usr/bin/ls [\"ls\"] cwd=" + se.proj + "\n",
+		" " + shPid + " exit status=0\n",
+		" " + shPid + " exit status=3\n",
+		" " + shPid + " 1 fork ",
+		" " + shPid + " 1 signal kill sig=15 target=",
+		" " + shPid + " 1 exit status=5\n",
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("log missing %q", want)
+		}
+	}
+	if t.Failed() {
+		t.Logf("log:\n%s", log)
+	}
+}
+
+func TestSandboxLogProcsSkipsThreads(t *testing.T) {
+	se := newSandboxEnv(t)
+	logPath := filepath.Join(se.proj, "procs.log")
+	script := `/run/sbrt/sbrt init -o - > /dev/null`
+	if _, err := exec.LookPath("python3"); err == nil {
+		script += `; python3 -c 'import threading; ts=[threading.Thread(target=lambda: None) for _ in range(4)]; [t.start() for t in ts]; [t.join() for t in ts]'`
+	}
+	if out, code := se.sh(t, script, "--log-procs", logPath); code != 0 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	b, _ := os.ReadFile(logPath)
+	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		f := strings.Fields(l)
+		if len(f) > 3 && f[3] == "fork" {
+			for _, field := range f[4:] {
+				if flags, ok := strings.CutPrefix(field, "flags="); ok {
+					var v uint64
+					fmt.Sscanf(flags, "0x%x", &v)
+					if v&0x10000 != 0 {
+						t.Errorf("thread creation logged as a fork: %s", l)
+					}
+				}
+			}
+		}
+	}
+	if !strings.Contains(string(b), " exec /run/sbrt/sbrt [\"/run/sbrt/sbrt\",\"init\",\"-o\",\"-\"]") {
+		t.Errorf("exec of the Go program missing:\n%s", b)
+	}
+}
+
+func TestSandboxLogBothToOneFile(t *testing.T) {
+	se := newSandboxEnv(t)
+	logPath := filepath.Join(se.proj, "both.log")
+	if out, code := se.sh(t, `cat ~/notes`, "--log-files", logPath, "--log-procs", logPath); code != 0 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	b, _ := os.ReadFile(logPath)
+	log := string(b)
+	for _, want := range []string{" openat read " + filepath.Join(se.home, "notes") + "\n", " exec /usr/bin/cat "} {
+		if !strings.Contains(log, want) {
+			t.Errorf("missing %q in:\n%s", want, log)
+		}
+	}
+	for _, l := range strings.Split(strings.TrimSpace(log), "\n") {
+		if !strings.HasPrefix(l, "20") || strings.Count(l, "\n") > 0 {
+			t.Errorf("garbled line: %q", l)
+		}
+	}
+}

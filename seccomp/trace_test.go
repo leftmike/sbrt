@@ -33,7 +33,7 @@ func TestTrace(t *testing.T) {
 		},
 	}
 	for goarch, tcs := range cases {
-		prog, err := Trace(goarch)
+		prog, err := Trace(goarch, true, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -53,7 +53,60 @@ func TestTrace(t *testing.T) {
 			}
 		}
 	}
-	if _, err := Trace("mips"); err == nil {
+	if _, err := Trace("mips", true, true); err == nil {
 		t.Error("expected error for unsupported architecture")
+	}
+}
+
+func TestTraceProcs(t *testing.T) {
+	const (
+		allow  = seccompRetAllow
+		notify = seccompRetUserNotif
+		eperm  = seccompRetErrno | errnoEPERM
+	)
+	x := tableX86_64.arch
+	a := tableARM64.arch
+	cases := []struct {
+		goarch       string
+		files, procs bool
+		name         string
+		d            seccompData
+		want         uint32
+	}{
+		{"amd64", false, true, "execve", seccompData{nr: 59, arch: x}, notify},
+		{"amd64", false, true, "fork", seccompData{nr: 57, arch: x}, notify},
+		{"amd64", false, true, "clone process", seccompData{nr: 56, arch: x, args: [6]uint64{0x11}}, notify},
+		{"amd64", false, true, "clone thread", seccompData{nr: 56, arch: x, args: [6]uint64{0x3d0f00}}, allow},
+		{"amd64", false, true, "clone3", seccompData{nr: 435, arch: x}, notify},
+		{"amd64", false, true, "kill", seccompData{nr: 62, arch: x}, notify},
+		{"amd64", false, true, "openat not traced", seccompData{nr: 257, arch: x}, allow},
+		{"amd64", false, true, "io_uring allowed without files", seccompData{nr: 425, arch: x}, allow},
+		{"amd64", true, false, "clone not traced without procs", seccompData{nr: 56, arch: x, args: [6]uint64{0x11}}, allow},
+		{"amd64", true, true, "openat with both", seccompData{nr: 257, arch: x}, notify},
+		{"amd64", true, true, "io_uring with files", seccompData{nr: 425, arch: x}, eperm},
+		{"arm64", false, true, "clone process", seccompData{nr: 220, arch: a, args: [6]uint64{0x11}}, notify},
+		{"arm64", false, true, "clone thread", seccompData{nr: 220, arch: a, args: [6]uint64{0x10000}}, allow},
+		{"arm64", false, true, "execve", seccompData{nr: 221, arch: a}, notify},
+		{"arm64", false, true, "tgkill", seccompData{nr: 131, arch: a}, notify},
+	}
+	for _, c := range cases {
+		prog, err := Trace(c.goarch, c.files, c.procs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := runBPF(t, prog, c.d); got != c.want {
+			t.Errorf("%s files=%v procs=%v %s: got %#x, want %#x", c.goarch, c.files, c.procs, c.name, got, c.want)
+		}
+	}
+	for goarch, tt := range traceTables {
+		prog, _ := Trace(goarch, false, true)
+		for nr, p := range tt.procs {
+			if nr == tt.clone {
+				continue
+			}
+			if got := runBPF(t, prog, seccompData{nr: nr, arch: tt.arch}); got != notify {
+				t.Errorf("%s %s (%d) is in the table but not trapped", goarch, p.Name, nr)
+			}
+		}
 	}
 }

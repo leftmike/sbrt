@@ -14,7 +14,9 @@ type ProxyEndpoint struct {
 
 type RunOptions struct {
 	Proxy      ProxyEndpoint
-	TraceFiles func(io.Reader)
+	TraceFiles bool
+	TraceProcs bool
+	Trace      func(io.Reader)
 }
 
 type Sandbox interface {

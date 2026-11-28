@@ -25,15 +25,74 @@ func p(path int) []PathArg         { return []PathArg{{CWD, path}} }
 func at(dirfd, path int) []PathArg { return []PathArg{{dirfd, path}} }
 func two(a, b PathArg) []PathArg   { return []PathArg{a, b} }
 
+// Proc describes a process-lifecycle syscall: argument indexes, -1 when absent.
+type Proc struct {
+	Name   string
+	Event  string
+	Path   PathArg
+	Argv   int
+	Flags  int
+	Target int
+	Sig    int
+	PidFD  bool
+	Clone3 bool
+	Code   int
+}
+
+const (
+	EventExec   = "exec"
+	EventFork   = "fork"
+	EventSignal = "signal"
+	EventExit   = "exit"
+
+	cloneThread = 0x10000
+)
+
+func exec(dirfd, path, argv int) Proc {
+	name := "execve"
+	if dirfd != CWD {
+		name = "execveat"
+	}
+	return Proc{Name: name, Event: EventExec, Path: PathArg{dirfd, path}, Argv: argv, Flags: -1, Target: -1, Sig: -1}
+}
+
+func fork(name string, flags int) Proc {
+	return Proc{Name: name, Event: EventFork, Argv: -1, Flags: flags, Target: -1, Sig: -1}
+}
+
+func exitGroup() Proc {
+	return Proc{Name: "exit_group", Event: EventExit, Argv: -1, Flags: -1, Target: -1, Sig: -1, Code: 0}
+}
+
+func signal(name string, target, sig int) Proc {
+	return Proc{Name: name, Event: EventSignal, Argv: -1, Flags: -1, Target: target, Sig: sig}
+}
+
 type traceTable struct {
 	arch       uint32
 	ioUringSet uint32
+	clone      uint32
 	syscalls   map[uint32]Traced
+	procs      map[uint32]Proc
 }
 
 var traceX86_64 = traceTable{
 	arch:       tableX86_64.arch,
 	ioUringSet: 425,
+	clone:      56,
+	procs: map[uint32]Proc{
+		56:  fork("clone", 0),
+		57:  fork("fork", -1),
+		58:  fork("vfork", -1),
+		59:  exec(CWD, 0, 1),
+		62:  signal("kill", 0, 1),
+		200: signal("tkill", 0, 1),
+		231: exitGroup(),
+		234: signal("tgkill", 1, 2),
+		322: exec(0, 1, 2),
+		424: {Name: "pidfd_send_signal", Event: EventSignal, Argv: -1, Flags: -1, Target: 0, Sig: 1, PidFD: true},
+		435: {Name: "clone3", Event: EventFork, Argv: -1, Flags: 0, Target: -1, Sig: -1, Clone3: true},
+	},
 	syscalls: map[uint32]Traced{
 		2:   {"open", p(0)},
 		4:   {"stat", p(0)},
@@ -82,6 +141,18 @@ var traceX86_64 = traceTable{
 var traceARM64 = traceTable{
 	arch:       tableARM64.arch,
 	ioUringSet: 425,
+	clone:      220,
+	procs: map[uint32]Proc{
+		94:  exitGroup(),
+		129: signal("kill", 0, 1),
+		130: signal("tkill", 0, 1),
+		131: signal("tgkill", 1, 2),
+		220: fork("clone", 0),
+		221: exec(CWD, 0, 1),
+		281: exec(0, 1, 2),
+		424: {Name: "pidfd_send_signal", Event: EventSignal, Argv: -1, Flags: -1, Target: 0, Sig: 1, PidFD: true},
+		435: {Name: "clone3", Event: EventFork, Argv: -1, Flags: 0, Target: -1, Sig: -1, Clone3: true},
+	},
 	syscalls: map[uint32]Traced{
 		33:  {"mknodat", at(0, 1)},
 		34:  {"mkdirat", at(0, 1)},
@@ -120,12 +191,33 @@ func TracedSyscalls(goarch string) (map[uint32]Traced, error) {
 	return t.syscalls, nil
 }
 
-// Trace returns a filter that sends traced syscalls to the listener and refuses
-// io_uring (it bypasses seccomp) and foreign-arch syscalls, so the log is complete.
-func Trace(goarch string) ([]byte, error) {
+func ProcSyscalls(goarch string) (map[uint32]Proc, error) {
 	t, ok := traceTables[goarch]
 	if !ok {
 		return nil, fmt.Errorf("seccomp: unsupported architecture %s", goarch)
+	}
+	return t.procs, nil
+}
+
+// Trace returns a filter that sends traced syscalls to the listener. With files,
+// io_uring is refused because it bypasses seccomp; foreign-arch syscalls always
+// are, since their numbers aren't in the tables. clone creating a thread is
+// let through in BPF; clone3 keeps its flags in memory, so __inner checks those.
+func Trace(goarch string, files, procs bool) ([]byte, error) {
+	t, ok := traceTables[goarch]
+	if !ok {
+		return nil, fmt.Errorf("seccomp: unsupported architecture %s", goarch)
+	}
+	nrs := map[uint32]bool{}
+	if files {
+		for nr := range t.syscalls {
+			nrs[nr] = true
+		}
+	}
+	if procs {
+		for nr := range t.procs {
+			nrs[nr] = true
+		}
 	}
 
 	var prog []insn
@@ -138,11 +230,26 @@ func Trace(goarch string) ([]byte, error) {
 
 	label("native")
 	emit(insn{code: bpfLdAbsW, k: offNr})
-	emit(insn{code: bpfJeqK, k: t.ioUringSet, jt: "deny"})
-	for _, nr := range sortedKeys(t.syscalls) {
+	if files {
+		emit(insn{code: bpfJeqK, k: t.ioUringSet, jt: "deny"})
+	}
+	if procs {
+		emit(insn{code: bpfJeqK, k: t.clone, jt: "clone"})
+	}
+	for _, nr := range sortedNrs(nrs) {
+		if procs && nr == t.clone {
+			continue
+		}
 		emit(insn{code: bpfJeqK, k: nr, jt: "notify"})
 	}
 	emit(insn{code: bpfRetK, k: seccompRetAllow})
+	if procs {
+		label("clone")
+		emit(insn{code: bpfLdAbsW, k: offArg0Low})
+		emit(insn{code: bpfJsetK, k: cloneThread, jt: "thread", jf: "notify"})
+		label("thread")
+		emit(insn{code: bpfRetK, k: seccompRetAllow})
+	}
 	label("notify")
 	emit(insn{code: bpfRetK, k: seccompRetUserNotif})
 	label("deny")
@@ -151,7 +258,7 @@ func Trace(goarch string) ([]byte, error) {
 	return assemble(prog)
 }
 
-func sortedKeys(m map[uint32]Traced) []uint32 {
+func sortedNrs(m map[uint32]bool) []uint32 {
 	keys := make([]uint32, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)
