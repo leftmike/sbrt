@@ -222,7 +222,7 @@ func procRecord(tid uint32, args [6]uint64, p seccomp.Proc) (Record, bool) {
 	case seccomp.EventFork:
 		if p.Clone3 {
 			flags, err := readUint64(tid, args[p.Flags])
-			if err != nil || flags&unix.CLONE_THREAD != 0 {
+			if err != nil || cloneIsThread(flags) {
 				return rec, false
 			}
 			rec.Flags = flags
@@ -381,49 +381,64 @@ func pidfdTarget(pid uint32, fd int32) (int32, bool) {
 
 const argvMax = 64 << 10
 
+func openMem(pid uint32) (*os.File, error) {
+	return os.Open("/proc/" + strconv.FormatUint(uint64(pid), 10) + "/mem")
+}
+
 func readArgv(pid uint32, addr uint64) ([]string, bool) {
-	if addr == 0 {
-		return nil, false
-	}
-	f, err := os.Open("/proc/" + strconv.FormatUint(uint64(pid), 10) + "/mem")
+	f, err := openMem(pid)
 	if err != nil {
 		return nil, false
 	}
 	defer f.Close()
+	return decodeArgv(f, addr)
+}
+
+// decodeArgv reads a NULL-terminated array of string pointers. The cap counts
+// each pointer and NUL too, so a flood of empty arguments is cut off as well.
+func decodeArgv(mem io.ReaderAt, addr uint64) ([]string, bool) {
+	if addr == 0 {
+		return nil, false
+	}
 	var argv []string
 	total := 0
 	for i := 0; ; i++ {
 		var ptr [8]byte
-		if _, err := f.ReadAt(ptr[:], int64(addr)+int64(8*i)); err != nil {
+		if _, err := mem.ReadAt(ptr[:], int64(addr)+int64(8*i)); err != nil {
 			return argv, true
 		}
 		p := binary.LittleEndian.Uint64(ptr[:])
 		if p == 0 {
 			return argv, false
 		}
-		s, err := readCString(f, p)
+		s, err := readCStringMax(mem, p, argvMax-total-9)
 		if err != nil {
 			return argv, true
 		}
-		if total+len(s) > argvMax {
-			return argv, true
-		}
-		total += len(s)
+		total += len(s) + 9
 		argv = append(argv, s)
 	}
 }
 
 func readUint64(pid uint32, addr uint64) (uint64, error) {
-	f, err := os.Open("/proc/" + strconv.FormatUint(uint64(pid), 10) + "/mem")
+	f, err := openMem(pid)
 	if err != nil {
 		return 0, err
 	}
 	defer f.Close()
+	return decodeUint64(f, addr)
+}
+
+func decodeUint64(mem io.ReaderAt, addr uint64) (uint64, error) {
 	var b [8]byte
-	if _, err := f.ReadAt(b[:], int64(addr)); err != nil {
+	if _, err := mem.ReadAt(b[:], int64(addr)); err != nil {
 		return 0, err
 	}
 	return binary.LittleEndian.Uint64(b[:]), nil
+}
+
+func cloneIsThread(flags uint64) bool {
+	return flags&unix.CLONE_THREAD != 0
 }
 
 func resolvePath(pid uint32, args [6]uint64, pa seccomp.PathArg) (string, bool) {
@@ -452,7 +467,7 @@ func resolvePath(pid uint32, args [6]uint64, pa seccomp.PathArg) (string, bool) 
 }
 
 func readString(pid uint32, addr uint64) (string, error) {
-	f, err := os.Open("/proc/" + strconv.FormatUint(uint64(pid), 10) + "/mem")
+	f, err := openMem(pid)
 	if err != nil {
 		return "", err
 	}
@@ -460,11 +475,19 @@ func readString(pid uint32, addr uint64) (string, error) {
 	return readCString(f, addr)
 }
 
-func readCString(f *os.File, addr uint64) (string, error) {
-	const pathMax = 4096
+const pathMax = 4096
+
+var errTooLong = errors.New("string too long")
+
+func readCString(f io.ReaderAt, addr uint64) (string, error) {
+	return readCStringMax(f, addr, pathMax)
+}
+
+// readCStringMax reads a NUL-terminated string of at most max bytes.
+func readCStringMax(f io.ReaderAt, addr uint64, max int) (string, error) {
 	const page = 4096
 	var buf []byte
-	for len(buf) < pathMax {
+	for len(buf) <= max {
 		n := int(page - (addr+uint64(len(buf)))%page)
 		chunk := make([]byte, n)
 		got, err := f.ReadAt(chunk, int64(addr)+int64(len(buf)))
@@ -477,10 +500,13 @@ func readCString(f *os.File, addr uint64) (string, error) {
 		chunk = chunk[:got]
 		for i, b := range chunk {
 			if b == 0 {
+				if len(buf)+i > max {
+					return "", errTooLong
+				}
 				return string(append(buf, chunk[:i]...)), nil
 			}
 		}
 		buf = append(buf, chunk...)
 	}
-	return "", errors.New("path too long")
+	return "", errTooLong
 }
