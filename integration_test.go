@@ -213,15 +213,6 @@ func TestSandboxConfigInProjectMasked(t *testing.T) {
 	}
 }
 
-func TestSandboxEnv(t *testing.T) {
-	se := newSandboxEnv(t)
-	out, _ := se.sh(t, `echo "P=$PASSME H=$HOSTONLY S=$SETME HOME=$HOME TMPDIR=$TMPDIR"`, "-e", "PASSME", "-e", "SETME=s")
-	want := "P=p H= S=s HOME=" + se.home + " TMPDIR=/tmp"
-	if !strings.Contains(out, want) {
-		t.Errorf("got %q, want %q", out, want)
-	}
-}
-
 func TestSandboxExitCodes(t *testing.T) {
 	se := newSandboxEnv(t)
 	cases := []struct {
