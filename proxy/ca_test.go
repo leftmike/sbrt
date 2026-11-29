@@ -80,6 +80,9 @@ func TestCALeafCache(t *testing.T) {
 	if a != b {
 		t.Error("leaf not cached")
 	}
+	if a.Leaf.Subject.CommonName != "" {
+		t.Error("OpenSSL checks a CN against DNS name constraints, so leaves must not have one")
+	}
 	if len(a.Certificate) != 2 || a.Leaf.NotAfter.After(ca.Cert.NotAfter) {
 		t.Errorf("chain %d certs, leaf expires %v", len(a.Certificate), a.Leaf.NotAfter)
 	}

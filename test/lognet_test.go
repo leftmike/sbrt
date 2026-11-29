@@ -1,0 +1,70 @@
+//go:build linux
+
+package test
+
+import (
+	"encoding/pem"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSandboxLogNet(t *testing.T) {
+	se := newSandboxEnv(t)
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl not installed")
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "secure hello "+r.URL.Path)
+	}))
+	defer srv.Close()
+	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	roots := filepath.Join(se.home, "outside", "roots.pem")
+	se.write(t, roots, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})))
+	se.env = append(se.env, "SSL_CERT_FILE="+roots)
+
+	url := "https://127.0.0.1:" + port
+	script := `export NO_PROXY= no_proxy=
+curl -sS ` + url + `/env; echo
+curl -sS --cacert /etc/ssl/certs/ca-certificates.crt ` + url + `/system; echo
+curl -sSv ` + url + `/issuer 2>&1 | grep -i 'issuer:'
+ls /run/sbrt`
+	if _, err := exec.LookPath("node"); err == nil {
+		script += `
+node -e "require('https').get('` + url + `/node', r => { r.resume(); console.log('node', r.statusCode) }).on('error', e => console.log('node error', e.message))"`
+	}
+	logPath := filepath.Join(se.proj, "net.log")
+	out, code := se.sh(t, script, "-a", "127.0.0.1", "--log-net", logPath)
+	for _, want := range []string{"secure hello /env", "secure hello /system", "sbrt per-run CA", "ca.pem"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("exit %d, missing %q in:\n%s", code, want, out)
+		}
+	}
+	if strings.Contains(out, "key") {
+		t.Errorf("something key-like in /run/sbrt:\n%s", out)
+	}
+
+	fi, err := os.Stat(logPath)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("net.log: %v %v", fi, err)
+	}
+	b, _ := os.ReadFile(logPath)
+	log := string(b)
+	paths := []string{"/env", "/system", "/issuer"}
+	if strings.Contains(out, "node 200") {
+		paths = append(paths, "/node")
+	} else if strings.Contains(script, "node -e") {
+		t.Errorf("node failed:\n%s", out)
+	}
+	for _, path := range paths {
+		if !strings.Contains(log, `"url":"`+url+path+`","status":200`) {
+			t.Errorf("no 200 for %s in net.log:\n%s", path, log)
+		}
+	}
+}

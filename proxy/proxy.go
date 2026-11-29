@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/leftmike/sbrt/policy"
@@ -25,7 +27,11 @@ type Proxy struct {
 	Log      io.Writer
 	Resolver func(ctx context.Context, host string) ([]netip.Addr, error)
 	Dial     func(ctx context.Context, network, addr string) (net.Conn, error)
+	CA       *CA
+	Roots    *x509.CertPool
+	NetLog   *NetLog
 
+	conns   atomic.Uint64
 	mu      sync.Mutex
 	blocked map[string]int
 	server  *http.Server
@@ -233,11 +239,13 @@ func (p *Proxy) Serve(l net.Listener) error {
 			IdleConnTimeout:       90 * time.Second,
 			ResponseHeaderTimeout: 0,
 		},
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			writeError(w, err)
-		},
+		ModifyResponse: recordStatus,
+		ErrorHandler:   recordError,
 	}
 	srv := &http.Server{
+		ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
+			return context.WithValue(ctx, connKey{}, p.conns.Add(1))
+		},
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodConnect {
 				p.handleConnect(w, r)
@@ -250,7 +258,11 @@ func (p *Proxy) Serve(l net.Listener) error {
 			if r.URL.Port() == "" {
 				r.URL.Host = net.JoinHostPort(r.URL.Hostname(), "80")
 			}
-			rp.ServeHTTP(w, r)
+			rec := netRecord{Time: time.Now(), Conn: connID(r.Context()), Event: "request", Target: r.URL.Host,
+				Proto: r.Proto, Method: r.Method, URL: r.URL.String()}
+			x := &exchange{}
+			rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), exchangeKey{}, x)))
+			p.finish(rec, x)
 		}),
 		ReadHeaderTimeout: 30 * time.Second,
 		ErrorLog:          nil,
@@ -310,6 +322,15 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if _, err := client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 		client.Close()
 		upstream.Close()
+		return
+	}
+	if p.CA != nil {
+		host, port, _ := net.SplitHostPort(r.Host)
+		var c net.Conn = client
+		if buf.Reader.Buffered() > 0 {
+			c = &bufConn{Conn: client, r: buf.Reader}
+		}
+		p.intercept(connID(r.Context()), c, upstream, host, port)
 		return
 	}
 	splice(client, buf.Reader, upstream)

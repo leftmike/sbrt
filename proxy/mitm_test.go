@@ -1,0 +1,337 @@
+package proxy
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) records(t *testing.T) []netRecord {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var recs []netRecord
+	for _, line := range strings.Split(strings.TrimSpace(s.b.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var r netRecord
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("%q: %v", line, err)
+		}
+		recs = append(recs, r)
+	}
+	return recs
+}
+
+type mitmEnv struct {
+	upstream *httptest.Server
+	port     string
+	proxy    *Proxy
+	addr     string
+	log      *syncBuffer
+	trustCA  *x509.CertPool
+}
+
+func newMITM(t *testing.T, h http.Handler) *mitmEnv {
+	t.Helper()
+	up := httptest.NewUnstartedServer(h)
+	up.EnableHTTP2 = true
+	up.StartTLS()
+	t.Cleanup(up.Close)
+	_, port, _ := net.SplitHostPort(up.Listener.Addr().String())
+
+	roots := x509.NewCertPool()
+	roots.AddCert(up.Certificate())
+	allow := patterns(t, "example.com:"+port, "127.0.0.1")
+	ca, err := NewCA(allow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := &syncBuffer{}
+	p := &Proxy{
+		Allow:    allow,
+		Resolver: (&fakeDNS{records: map[string][]string{"example.com": {"127.0.0.1"}}}).resolve,
+		CA:       ca,
+		Roots:    roots,
+		NetLog:   &NetLog{Out: log},
+	}
+	trust := x509.NewCertPool()
+	trust.AddCert(ca.Cert)
+	return &mitmEnv{upstream: up, port: port, proxy: p, addr: startProxy(t, p), log: log, trustCA: trust}
+}
+
+func (e *mitmEnv) url(path string) string { return "https://example.com:" + e.port + path }
+
+func (e *mitmEnv) client(h2 bool) *http.Client {
+	pu, _ := url.Parse("http://" + e.addr)
+	return &http.Client{Transport: &http.Transport{
+		Proxy:             http.ProxyURL(pu),
+		TLSClientConfig:   &tls.Config{RootCAs: e.trustCA},
+		ForceAttemptHTTP2: h2,
+	}, Timeout: 10 * time.Second}
+}
+
+func (e *mitmEnv) tunnel(t *testing.T) net.Conn {
+	t.Helper()
+	c, err := net.Dial("tcp", e.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := "example.com:" + e.port
+	fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+	resp, err := http.ReadResponse(bufio.NewReader(c), &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("CONNECT: %v %v", resp, err)
+	}
+	return c
+}
+
+func (e *mitmEnv) tlsError(t *testing.T, want string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, r := range e.log.records(t) {
+			if r.Event == "tls_error" && strings.Contains(r.Error, want) {
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Errorf("no tls_error containing %q in %+v", want, e.log.records(t))
+}
+
+func echoHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		fmt.Fprintf(w, "%s %s host=%s body=%s", r.Proto, r.URL.Path, r.Host, body)
+	})
+}
+
+func TestInterceptHTTP1AndHTTP2(t *testing.T) {
+	e := newMITM(t, echoHandler())
+	for _, c := range []struct {
+		h2    bool
+		proto string
+	}{{false, "HTTP/1.1"}, {true, "HTTP/2.0"}} {
+		resp, err := e.client(c.h2).Post(e.url("/v1/messages?x=1"), "text/plain", strings.NewReader("hi"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		want := fmt.Sprintf("%s /v1/messages host=example.com:%s body=hi", c.proto, e.port)
+		if resp.Proto != c.proto || string(body) != want {
+			t.Errorf("client %s, body %q, want %q", resp.Proto, body, want)
+		}
+		if resp.TLS.PeerCertificates[0].Issuer.CommonName != "sbrt per-run CA" {
+			t.Errorf("client saw issuer %s", resp.TLS.PeerCertificates[0].Issuer)
+		}
+	}
+	recs := e.log.records(t)
+	if len(recs) != 2 {
+		t.Fatalf("records: %+v", recs)
+	}
+	for i, proto := range []string{"HTTP/1.1", "HTTP/2.0"} {
+		r := recs[i]
+		if r.Event != "request" || r.Method != "POST" || r.Status != 200 || r.Proto != proto ||
+			r.URL != e.url("/v1/messages?x=1") || r.Target != "example.com:"+e.port || r.Conn == 0 {
+			t.Errorf("record %d: %+v", i, r)
+		}
+	}
+	if recs[0].Conn == recs[1].Conn {
+		t.Error("separate client connections share a conn id")
+	}
+}
+
+func TestInterceptStreams(t *testing.T) {
+	release := make(chan struct{})
+	e := newMITM(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "data: first\n\n")
+		w.(http.Flusher).Flush()
+		<-release
+		io.WriteString(w, "data: second\n\n")
+	}))
+	defer close(release)
+	resp, err := e.client(false).Get(e.url("/stream"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(resp.Body).ReadString('\n')
+		got <- line
+	}()
+	select {
+	case line := <-got:
+		if line != "data: first\n" {
+			t.Errorf("got %q", line)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first event was held back until the response finished")
+	}
+}
+
+func TestInterceptRedialsAfterUpstreamCloses(t *testing.T) {
+	e := newMITM(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Connection", "close")
+		io.WriteString(w, "ok")
+	}))
+	c := e.client(false)
+	for i := 0; i < 3; i++ {
+		resp, err := c.Get(e.url("/"))
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Errorf("request %d: status %d", i, resp.StatusCode)
+		}
+	}
+}
+
+func TestInterceptUntrustedUpstream(t *testing.T) {
+	e := newMITM(t, echoHandler())
+	e.proxy.Roots = x509.NewCertPool()
+	if _, err := e.client(false).Get(e.url("/")); err == nil {
+		t.Fatal("request succeeded through an upstream the proxy can't verify")
+	}
+	e.tlsError(t, "upstream: tls: failed to verify certificate")
+}
+
+func TestInterceptClientDistrustsCA(t *testing.T) {
+	e := newMITM(t, echoHandler())
+	e.trustCA = x509.NewCertPool()
+	if _, err := e.client(false).Get(e.url("/")); err == nil {
+		t.Fatal("client accepted a leaf from a CA it doesn't trust")
+	}
+	e.tlsError(t, "bad certificate")
+}
+
+func TestInterceptSNIMismatch(t *testing.T) {
+	e := newMITM(t, echoHandler())
+	tc := tls.Client(e.tunnel(t), &tls.Config{ServerName: "evil.com", InsecureSkipVerify: true})
+	if err := tc.Handshake(); err == nil {
+		t.Error("handshake succeeded with SNI for another host")
+	}
+	tc.Close()
+	e.tlsError(t, "SNI evil.com doesn't match")
+}
+
+func TestInterceptNonHTTPALPN(t *testing.T) {
+	e := newMITM(t, echoHandler())
+	tc := tls.Client(e.tunnel(t), &tls.Config{ServerName: "example.com", RootCAs: e.trustCA, NextProtos: []string{"imap"}})
+	if err := tc.Handshake(); err == nil {
+		t.Error("handshake succeeded with a non-HTTP ALPN")
+	}
+	tc.Close()
+	e.tlsError(t, "non-HTTP protocols [imap]")
+}
+
+func TestInterceptHostMismatch(t *testing.T) {
+	e := newMITM(t, echoHandler())
+	for _, h2 := range []bool{false, true} {
+		for _, host := range []string{"evil.com", "example.com:1"} {
+			req, _ := http.NewRequest("GET", e.url("/"), nil)
+			req.Host = host
+			resp, err := e.client(h2).Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusMisdirectedRequest || !strings.Contains(string(body), "doesn't match") {
+				t.Errorf("h2 %v, Host %s: %d %q", h2, host, resp.StatusCode, body)
+			}
+		}
+	}
+	req, _ := http.NewRequest("GET", e.url("/"), nil)
+	req.Host = "EXAMPLE.com."
+	resp, err := e.client(false).Do(req)
+	if err != nil || resp.StatusCode != 200 {
+		t.Errorf("case and trailing dot: %v %v", resp, err)
+	}
+}
+
+func TestInterceptUpgrade(t *testing.T) {
+	e := newMITM(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Upgrade") != "echo" {
+			http.Error(w, "want upgrade", 400)
+			return
+		}
+		w.Header().Set("Connection", "Upgrade")
+		w.Header().Set("Upgrade", "echo")
+		w.WriteHeader(http.StatusSwitchingProtocols)
+		conn, brw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		brw.Flush()
+		io.Copy(conn, brw)
+	}))
+	tc := tls.Client(e.tunnel(t), &tls.Config{ServerName: "example.com", RootCAs: e.trustCA, NextProtos: []string{"http/1.1"}})
+	defer tc.Close()
+	fmt.Fprintf(tc, "GET /ws HTTP/1.1\r\nHost: example.com:%s\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n", e.port)
+	r := bufio.NewReader(tc)
+	resp, err := http.ReadResponse(r, nil)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade: %v %v", resp, err)
+	}
+	fmt.Fprint(tc, "ping\n")
+	tc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if line, err := r.ReadString('\n'); line != "ping\n" {
+		t.Errorf("echo after upgrade: %q %v", line, err)
+	}
+}
+
+func TestPlainHTTPLogged(t *testing.T) {
+	backend := httptest.NewServer(echoHandler())
+	defer backend.Close()
+	_, port, _ := net.SplitHostPort(backend.Listener.Addr().String())
+	log := &syncBuffer{}
+	p := &Proxy{
+		Allow:    patterns(t, "app.test", "127.0.0.1"),
+		Resolver: (&fakeDNS{records: map[string][]string{"app.test": {"127.0.0.1"}}}).resolve,
+		NetLog:   &NetLog{Out: log},
+	}
+	pu, _ := url.Parse("http://" + startProxy(t, p))
+	c := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
+	for _, u := range []string{"http://app.test:" + port + "/a", "http://other.test/b"} {
+		resp, err := c.Get(u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	recs := log.records(t)
+	if len(recs) != 2 || recs[0].Status != 200 || recs[0].URL != "http://app.test:"+port+"/a" ||
+		recs[1].Status != http.StatusForbidden || !strings.Contains(recs[1].Error, "not in allow list") {
+		t.Errorf("records: %+v", recs)
+	}
+}

@@ -61,6 +61,7 @@ Flags add to the config for a single run:
 -c, --config FILE        use this config file instead of ~/.sbrt/sbrt.hcl
     --log-files FILE     log every path the command tries to use
     --log-procs FILE     log the processes the command forks, execs and signals
+    --log-net FILE       decrypt and log the command's HTTP and HTTPS requests
     --dry-run            print the resolved policy and bwrap command
 -v                       verbose
 ```

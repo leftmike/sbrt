@@ -580,11 +580,10 @@ func TestRunInspectWritesTrust(t *testing.T) {
 	roots := filepath.Join(ta.proj, "roots.pem")
 	ta.write(t, roots, "HOST ROOTS")
 	ta.environ = append(ta.environ, "SSL_CERT_FILE="+roots)
-	ta.inspect = true
 	fake := &fakeSandbox{}
 	ta.sandbox = func() (sandbox.Sandbox, error) { return fake, nil }
 
-	if code := ta.main([]string{"-w", ".", "-a", "example.com:443", "true"}); code != 0 {
+	if code := ta.main([]string{"-w", ".", "-a", "example.com:443", "--log-net", "net.log", "true"}); code != 0 {
 		t.Fatalf("exit %d: %s", code, ta.errOut)
 	}
 	if !fake.policy.Inspect || len(fake.trust) != 2 {
@@ -599,7 +598,10 @@ func TestRunInspectWritesTrust(t *testing.T) {
 	}
 
 	fake.trust = nil
-	if code := ta.main([]string{"-w", ".", "true"}); code != 0 || fake.ro.Trust.Bundle != "" {
+	if fi, err := os.Stat(filepath.Join(ta.proj, "net.log")); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("net.log: %v %v", fi, err)
+	}
+	if code := ta.main([]string{"-w", ".", "--log-net", "net.log", "true"}); code != 0 || fake.ro.Trust.Bundle != "" {
 		t.Errorf("no allow entries: exit %d, trust %+v", code, fake.ro.Trust)
 	}
 }

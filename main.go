@@ -36,6 +36,7 @@ Run flags:
   -c, --config FILE        use this config file instead of ~/.sbrt/sbrt.hcl
       --log-files FILE     log every path the command tries to use
       --log-procs FILE     log the processes the command forks, execs and signals
+      --log-net FILE       decrypt and log the command's HTTP and HTTPS requests
       --dry-run            print the resolved policy and bwrap command
   -v                       verbose
 `
@@ -49,7 +50,6 @@ type app struct {
 	goos    string
 	self    string
 	sandbox func() (sandbox.Sandbox, error)
-	inspect bool
 }
 
 func main() {
@@ -169,6 +169,7 @@ func (a *app) cmdRun(args []string) (int, error) {
 	verbose := set.Bool("v", false, "")
 	logFiles := set.String("log-files", "", "")
 	logProcs := set.String("log-procs", "", "")
+	logNet := set.String("log-net", "", "")
 	if err := set.Parse(args); err != nil {
 		return 0, err
 	}
@@ -201,7 +202,7 @@ func (a *app) cmdRun(args []string) (int, error) {
 		Cwd:     a.cwd,
 		Environ: a.environ,
 		Command: command,
-		Inspect: a.inspect,
+		Inspect: *logNet != "",
 	})
 	if err != nil {
 		return 0, err
@@ -223,36 +224,6 @@ func (a *app) cmdRun(args []string) (int, error) {
 		return 0, err
 	}
 
-	var ro sandbox.RunOptions
-	var prx *proxy.Proxy
-	if len(p.Allow) > 0 {
-		dir, err := prepareRunDir(a.home)
-		if err != nil {
-			return 0, err
-		}
-		defer os.RemoveAll(dir)
-		ro.Proxy.Socket = filepath.Join(dir, "proxy.sock")
-		l, err := listenUnix(ro.Proxy.Socket)
-		if err != nil {
-			return 0, err
-		}
-		prx = &proxy.Proxy{Allow: p.Allow, Deny: p.Deny}
-		if p.Inspect {
-			ca, err := proxy.NewCA(p.Allow)
-			if err != nil {
-				return 0, err
-			}
-			if ro.Trust, err = writeTrust(dir, ca, a.environ); err != nil {
-				return 0, err
-			}
-		}
-		if *verbose {
-			prx.Log = a.stderr
-		}
-		go prx.Serve(l)
-		defer prx.Close()
-	}
-
 	opened := map[string]io.Writer{}
 	openLog := func(name string) (io.Writer, error) {
 		path := a.abs(name)
@@ -272,6 +243,41 @@ func (a *app) cmdRun(args []string) (int, error) {
 			w.(*tracelog.LockedWriter).W.(*os.File).Close()
 		}
 	}()
+
+	var ro sandbox.RunOptions
+	var prx *proxy.Proxy
+	if len(p.Allow) > 0 {
+		dir, err := prepareRunDir(a.home)
+		if err != nil {
+			return 0, err
+		}
+		defer os.RemoveAll(dir)
+		ro.Proxy.Socket = filepath.Join(dir, "proxy.sock")
+		l, err := listenUnix(ro.Proxy.Socket)
+		if err != nil {
+			return 0, err
+		}
+		prx = &proxy.Proxy{Allow: p.Allow, Deny: p.Deny}
+		if p.Inspect {
+			w, err := openLog(*logNet)
+			if err != nil {
+				return 0, err
+			}
+			if prx.CA, err = proxy.NewCA(p.Allow); err != nil {
+				return 0, err
+			}
+			if ro.Trust, err = writeTrust(dir, prx.CA, a.environ); err != nil {
+				return 0, err
+			}
+			prx.NetLog = &proxy.NetLog{Out: w}
+		}
+		if *verbose {
+			prx.Log = a.stderr
+		}
+		go prx.Serve(l)
+		defer prx.Close()
+	}
+
 	var fl *tracelog.FileLog
 	var pl *tracelog.ProcLog
 	if *logFiles != "" {
