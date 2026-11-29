@@ -86,4 +86,21 @@ Each log ends with a summary on stderr, such as `sbrt: 3 paths outside your gran
 
 ## Exit codes
 
-`sbrt` exits with the command's exit code, or 128 plus the signal number if the command was killed by a signal. If the sandbox itself fails to start, `sbrt` exits with 125.
+`sbrt` exits with the command's exit code, or 128 plus the signal number if the command was killed by a signal. If the sandbox itself fails to start, `sbrt` exits with 125 and prints an `sbrt:` message; a command that exits with 125 itself gets no message.
+
+## Things to know
+
+- **Grant directories for files that are saved atomically.** Many tools save by writing a temp file and renaming it over the original. With only the file granted, the temp file can't be created, and a file granted separately inside a writable directory can't be renamed over (`EBUSY`). Grant the containing directory.
+- **Paths that don't exist are skipped** (shown with `-v`). To allow a path that will be created later, grant its parent.
+- **A read-only `~` exposes everything under it** except the `deny` list. To tighten it, remove `"~"` and list the paths tools need.
+- **`HOME`, `TMPDIR` and the proxy variables are set by `sbrt`** and can't be listed in `env`. The proxy variables are set only when `network.allow` is non-empty. Programs that ignore them can't connect.
+- **No ssh.** Use git over https. If you grant ssh keys, you can route ssh through the proxy with OpenBSD netcat, with the host and port 22 in `allow`: `ssh -o ProxyCommand='nc -X connect -x 127.0.0.1:3128 %h %p' …`
+- **If the sandbox won't start**, `sbrt` prints hints about sysctls that block unprivileged user namespaces, such as `kernel.apparmor_restrict_unprivileged_userns=1` on Ubuntu 24.04.
+- **Logging limitations:**
+  - The file log records attempts, not results.
+  - While logging, `io_uring` is refused (programs fall back to normal syscalls), and 32-bit programs don't run.
+  - In the process log, an exit status occasionally shows as `?` when the parent reaped the child in a way `sbrt` couldn't see.
+  - A program whose signal handlers don't use `SA_RESTART` can see a stray `EINTR` while logging is on.
+  - The process log can contain secrets passed on command lines, so it's written with mode 0600.
+
+See [DESIGN.md](DESIGN.md) for why `sbrt` works the way it does.

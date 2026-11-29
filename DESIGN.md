@@ -1,0 +1,85 @@
+# sbrt design notes
+
+Why `sbrt` is built the way it is. Most of these explain code that looks more complicated than it needs to be; simplifying it would bring back the problem it solves.
+
+## Configuration
+
+- **One config file per run, never merged.** `--config FILE` replaces `~/.sbrt/sbrt.hcl` instead of adding to it. If configs were merged, a project config could only add access, never remove a global grant such as read access to `~`. It also makes what applies obvious: `--dry-run` names one file. The cost is that every config is complete on its own, system paths included, with no `include`.
+- **Nothing is read from the current directory.** A cloned repo can't ship a config that grants itself access, so there is nothing to trust or approve.
+- **Nothing is granted implicitly.** There are no built-in system paths; `sbrt init` writes them into the file, where they can be seen and edited. Only the candidates that exist on the machine are written.
+- **When the same path is in more than one list, the most restrictive entry wins.** That keeps flags safe to combine with the file: if the file denies `~/.ssh`, `-w ~/.ssh` can't undo it.
+- **Filesystem `deny` uses specificity, network `deny` always wins.** Paths nest, so "most specific wins" works naturally and lets a grant inside a denied directory be visible again. Host wildcards don't nest cleanly, so for the network `deny` exists only to cut exceptions out of broad allows.
+- **The config is evaluated with a nil `EvalContext`**, so HCL variables and functions (`env.HOME`, `file(...)`) are rejected. `version` is decoded first, so a newer schema gets "needs a newer sbrt" rather than an unknown-attribute error.
+
+## Filesystem
+
+- **Most specific wins is implemented by mount order.** Rules are emitted shallowest first, so a deeper mount covers a shallower one.
+- **Carve-outs inside a write grant are pinned.** The directories between a write grant and a read-only or hidden path inside it are writable, so the sandbox could rename one aside and recreate the path: `mv .git .git-old; mkdir -p .git/hooks` would plant a hook that git outside the sandbox later runs. Linux won't rename or remove a mount point, so `sbrt` binds each of those directories onto itself. Moving files across a pin becomes copy-and-delete (`EXDEV`), which `mv` and git handle. The config file in use gets the same treatment when it's inside a write grant.
+- **The config file in use and `~/.sbrt` are masked**, like a `deny` that nothing can override, so an agent can't grant itself more on the next run. `sbrt` creates `~/.sbrt` (0700) before every run, because a path must exist to be masked; otherwise a writable home would let the sandbox plant a global config.
+- **Denied files are `/dev/null` on a `nodev` mount**, so opening them fails with `EACCES`. Denied directories are an empty read-only tmpfs.
+- **Ungranted `$HOME` and cwd are empty read-only directories**, so tools that expect them don't crash and writes fail loudly with `EROFS` instead of vanishing.
+- **Symlinks:** a rule's mount destination is where its path resolves inside the sandbox, walking the mounts already placed. With `~/.ssh -> ~/dotfiles/ssh`, `deny = ["~/.ssh"]` lands on `~/dotfiles/ssh` and hides the keys under both names. Mounting at the symlink itself would make bwrap fail. A deny whose target is outside every grant is skipped; the link dangles, which hides it too.
+- **`/run/sbrt` is reserved** for sbrt's binary and the proxy socket; a grant that would put host files there is an error.
+
+## Running inside the sandbox
+
+`sbrt` re-runs itself inside the sandbox as `sbrt __inner` (PID 1, bound read-only at `/run/sbrt/sbrt`).
+
+- **Why:** `--unshare-net` leaves only loopback, and the only way out is the bind-mounted proxy socket. Nearly every client expects `HTTP_PROXY` to be a TCP address, and almost none can use a Unix socket, so something must listen on `127.0.0.1:3128` inside the sandbox and relay to the socket.
+- **Rejected alternatives:**
+  - Opening the listener from the host: entering the sandbox's network means joining its user namespace, which a multithreaded process (every Go program) can't do without cgo that runs before the runtime, as runc does.
+  - A virtual network card with pasta or slirp4netns: an external dependency and a userspace network stack in the attack surface.
+  - `socat` or a separate helper binary: another dependency or another file to ship.
+- **The bridge holds no policy.** It copies bytes; every decision is made by the proxy on the host. Killing it only loses the sandbox its own network.
+- **The proxy runs only when `allow` is non-empty.** With no allow entries there is no proxy, socket or bridge, and programs fail closed.
+
+## Signals and job control
+
+- **bwrap doesn't forward signals**, dies on SIGTERM/SIGINT (then `--die-with-parent` kills the sandbox), and Linux drops signals sent to a PID-namespace init without a handler. So the host `sbrt` ignores SIGINT and SIGQUIT before starting bwrap, `__inner` is PID 1 with handlers, and SIGTERM/SIGHUP sent to `sbrt` are forwarded to `__inner` and then to the command. Ctrl-C reaches the command through the terminal's process group, not through `sbrt`.
+- **Job control:** process groups outside the sandbox's PID namespace have no ID inside it, so an interactive shell couldn't restore the terminal's process group. When `sbrt` is in the terminal's foreground, `__inner` starts the command in its own process group and makes it the foreground group. On Ctrl-Z, `__inner` (waiting with `WUNTRACED`) writes to a pipe on fd 4 and the host stops its own group. On SIGCONT the host writes `f` or `b` to fd 5, and `__inner` gives the terminal back only for `f`.
+- **No `--new-session`.** It breaks job control and terminal signals for interactive agents; TIOCSTI is blocked with seccomp instead.
+- **No fd leaks into the command.** bwrap passes the seccomp pipe (4), the job-control pipes (5, 6) and the log pipe (7) without close-on-exec. `__inner` marks fds 3-7 close-on-exec, so the command can't forge "stopped" messages or log records.
+- **Exit codes:** bwrap reports the exit code on `--json-status-fd`; if it never does, the sandbox wasn't set up and `sbrt` exits 125. `__inner` uses 127 and 126 as shells do.
+
+## Seccomp filter
+
+A classic-BPF program assembled by hand in pure Go (no cgo or libseccomp), passed to bwrap on fd 4.
+
+- **`ioctl` TIOCSTI and TIOCLINUX** get `EPERM`. Only the low 32 bits of the command are compared, because the kernel ignores the rest; comparing all 64 would let `1<<32 | TIOCSTI` through (CVE-2019-10063 in Flatpak).
+- **`ptrace`, `process_vm_readv` and `process_vm_writev`** get `EPERM`. The last two read and write another process's memory like `ptrace`, so blocking `ptrace` alone would leave a gap.
+- **Architectures:** native and compat tables for amd64 and arm64. On x86_64, x32 syscall numbers (bit 30) are refused, because they'd otherwise get past the native checks.
+- **`--disable-userns`** stops nested user namespaces; it needs bwrap 0.8.
+
+## Network proxy
+
+- **HTTP forward proxy** (CONNECT plus absolute-URI plain HTTP), with no TLS interception. Decisions use the CONNECT target or the URL; the port checked is the destination port, and a `Host` header can't change it.
+- **No DNS lookup for names that can't be allowed.** A name matched by a hostname `deny`, or by no hostname `allow`, is refused without a lookup; otherwise a sandboxed process could leak data through the queries themselves (`<secret>.attacker.example`).
+- **IP and CIDR `allow` entries don't admit hostnames on their own**, since that would mean resolving every name the sandbox asks for. They allow IP-literal requests and unlock private ranges for hostnames a hostname entry already admits.
+- **SSRF and rebinding guard:** after resolving, restricted addresses (loopback, private, link-local and metadata addresses, CGNAT, NAT64 and others) are refused unless an IP or CIDR `allow` entry covers them; a hostname wildcard, even `*`, is never enough. IPv4-mapped addresses are unmapped first. The proxy dials the first allowed address and never re-resolves.
+- **No SOCKS5 and no ssh relay.** Most tools speak HTTP CONNECT, and `sbrt init` hides `~/.ssh` anyway.
+- **Long socket paths:** Unix socket paths are limited to 108 bytes, so with a deep `$HOME` the host binds through `/proc/self/fd/<dirfd>/proxy.sock`.
+
+## File and process logs
+
+- **Mechanism: seccomp user notification**, which is unprivileged and pure Go. `strace`, fanotify/inotify, FUSE, eBPF/auditd and `LD_PRELOAD` either need root, can't tell who made an access, miss failed attempts, or are easy to bypass. The proc connector needs `CAP_NET_ADMIN`, `ptrace` is blocked by our own filter, and polling `/proc` misses short-lived processes.
+- **The `__trace` intermediate.** The filter must cover the command but not `__inner`, which answers the notifications (a process trapping its own syscalls would deadlock). Go can't run code between fork and exec, so `__inner` starts `sbrt __trace`, which locks to one OS thread, installs the filter, sends the listener fd back over a socketpair, and execs the command.
+- **The log is visibility, never enforcement.** The mount namespace decides what's reachable, so the race where a path changes between the check and the call doesn't matter. Calls continue with `SECCOMP_USER_NOTIF_FLAG_CONTINUE`.
+- **`io_uring_setup` is refused** while logging, because io_uring opens files without going through seccomp. 32-bit syscalls get `ENOSYS`, because their numbers aren't in the tables.
+- **The host writes the logs** (mode 0600, since argv can hold secrets); records come from `__inner` as JSON lines on fd 7, so the log file never has to be reachable from inside.
+- **Threads are skipped.** For `clone` the flags are a register, so BPF lets thread creation through. For `clone3` they're in memory BPF can't read, so every `clone3` is trapped and `__inner` drops threads.
+- **Every line carries pid and ppid**, because a child's pid isn't known when its parent's fork is trapped; the child's later lines link it into the tree.
+- **Cost:** about 150 µs per trapped call on WSL2, dominated by context switches. Caching `/proc/<pid>/mem` fds made no measurable difference.
+
+### Exit statuses
+
+- **`exit_group` must not be trapped.** When a signal arrives while a process waits on a notification, the kernel abandons it with `-ERESTARTSYS`. For a handler without `SA_RESTART` that becomes `EINTR`, so `exit_group` returned and glibc's `_exit` hit `hlt`: `sh -c 'ls; sleep 0.1 & kill $!'` died with SIGSEGV in about 40% of runs.
+- **Instead, `wait4` and `waitid` are trapped.** Before the call continues, `__inner` logs each zombie child's status from `/proc/<pid>/stat`. `EINTR` from a wait is normal and every program retries it.
+- **Blocking waits are held** until a child the wait would accept exits (or stops, with `WUNTRACED`), because otherwise the kernel reaps it with no further notification. The hold is interruptible, so shell traps still run during `wait`. `WCONTINUED` waits aren't held, because a continue can't be seen in `/proc`.
+- **`SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` isn't used.** It only narrowed the `exit_group` race, and it would stop traps from running during a held wait.
+- **A non-blocking wait right after a kill** races the dying child, so a child that is exiting or has a fatal signal pending gets up to 100 ms to become a zombie first.
+- **Fallbacks:** a pidfd watcher for every process seen in an event (signal targets included, opened before the call continues), and orphans reparented to `__inner` are peeked with `WNOWAIT` before being reaped. Each exit is logged once, keyed by pid and start time so a recycled pid is a new process.
+
+## Not done yet
+
+- **macOS:** `sandbox-exec` with a generated SBPL profile: `(deny default)`, `subpath` rules in policy order (later rules override, like the mount order), network only to `localhost:<proxy port>`, and the proxy on loopback TCP. A config written by `sbrt init` is OS-specific, since system paths differ.
+- **Windows:** needs a research spike. Candidates are an AppContainer with ACL grants for its SID and a loopback exemption for the proxy, or running inside a WSL2 or Hyper-V utility VM. The policy and proxy split should stay the same.
