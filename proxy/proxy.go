@@ -22,14 +22,15 @@ import (
 )
 
 type Proxy struct {
-	Allow    []policy.HostPattern
-	Deny     []policy.HostPattern
-	Log      io.Writer
-	Resolver func(ctx context.Context, host string) ([]netip.Addr, error)
-	Dial     func(ctx context.Context, network, addr string) (net.Conn, error)
-	CA       *CA
-	Roots    *x509.CertPool
-	NetLog   *NetLog
+	Allow       []policy.HostPattern
+	Deny        []policy.HostPattern
+	Log         io.Writer
+	Resolver    func(ctx context.Context, host string) ([]netip.Addr, error)
+	Dial        func(ctx context.Context, network, addr string) (net.Conn, error)
+	CA          *CA
+	Roots       *x509.CertPool
+	NetLog      *NetLog
+	Passthrough []policy.HostPattern
 
 	conns   atomic.Uint64
 	mu      sync.Mutex
@@ -323,8 +324,8 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		upstream.Close()
 		return
 	}
-	if p.CA != nil {
-		host, port, _ := net.SplitHostPort(r.Host)
+	host, port, _ := net.SplitHostPort(r.Host)
+	if p.CA != nil && !p.passthrough(host, port) {
 		var c net.Conn = client
 		if buf.Reader.Buffered() > 0 {
 			c = &bufConn{Conn: client, r: buf.Reader}
@@ -332,18 +333,36 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		p.intercept(connID(r.Context()), c, upstream, host, port)
 		return
 	}
-	splice(client, buf.Reader, upstream)
+	start := time.Now()
+	sent, received := splice(client, buf.Reader, upstream)
+	p.NetLog.write(netRecord{Time: start, Conn: connID(r.Context()), Event: "tunnel", Target: r.Host,
+		Addr: upstream.RemoteAddr().String(), Sent: sent, Received: received, Millis: time.Since(start).Milliseconds()})
 }
 
-func splice(client net.Conn, buffered *bufio.Reader, upstream net.Conn) {
+func (p *Proxy) passthrough(host, port string) bool {
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		return false
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	addr, _ := netip.ParseAddr(host)
+	for _, pt := range p.Passthrough {
+		if pt.Match(host, addr.Unmap(), n) {
+			return true
+		}
+	}
+	return false
+}
+
+func splice(client net.Conn, buffered *bufio.Reader, upstream net.Conn) (sent, received int64) {
 	done := make(chan struct{}, 2)
 	go func() {
-		io.Copy(upstream, buffered)
+		sent, _ = io.Copy(upstream, buffered)
 		closeWrite(upstream)
 		done <- struct{}{}
 	}()
 	go func() {
-		io.Copy(client, upstream)
+		received, _ = io.Copy(client, upstream)
 		closeWrite(client)
 		done <- struct{}{}
 	}()
@@ -351,6 +370,7 @@ func splice(client net.Conn, buffered *bufio.Reader, upstream net.Conn) {
 	<-done
 	client.Close()
 	upstream.Close()
+	return sent, received
 }
 
 func closeWrite(c net.Conn) {

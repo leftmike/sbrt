@@ -58,6 +58,7 @@ type Policy struct {
 	Skipped      []Skip
 	Allow        []HostPattern
 	Deny         []HostPattern
+	Passthrough  []HostPattern
 	Env          []string
 	EnvMissing   []string
 	Inspect      bool
@@ -96,6 +97,9 @@ func Resolve(in Input) (*Policy, error) {
 		return nil, err
 	}
 	if p.Deny, err = parsePatterns(cfg.DenyNet); err != nil {
+		return nil, err
+	}
+	if p.Passthrough, err = parsePatterns(cfg.Passthrough); err != nil {
 		return nil, err
 	}
 	p.Inspect = in.Inspect && len(p.Allow) > 0

@@ -24,6 +24,7 @@ type NetLog struct {
 
 	mu       sync.Mutex
 	requests map[string]int
+	tunnels  map[string]int
 	failures map[string]string
 }
 
@@ -43,6 +44,8 @@ type netRecord struct {
 	RespHeaders http.Header `json:"resp_headers,omitempty"`
 	ReqBody     *body       `json:"req_body,omitempty"`
 	RespBody    *body       `json:"resp_body,omitempty"`
+	Sent        int64       `json:"sent,omitempty"`
+	Received    int64       `json:"received,omitempty"`
 	Error       string      `json:"error,omitempty"`
 	Millis      int64       `json:"ms,omitempty"`
 }
@@ -71,6 +74,11 @@ func (l *NetLog) write(r netRecord) {
 			l.requests = map[string]int{}
 		}
 		l.requests[strings.TrimSuffix(r.Target, ":443")]++
+	case "tunnel":
+		if l.tunnels == nil {
+			l.tunnels = map[string]int{}
+		}
+		l.tunnels[strings.TrimSuffix(r.Target, ":443")]++
 	case "tls_error":
 		if l.failures == nil {
 			l.failures = map[string]string{}
@@ -84,27 +92,13 @@ func (l *NetLog) Summary(limit int) []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var lines []string
-	if len(l.requests) > 0 {
-		total := 0
-		hosts := make([]string, 0, len(l.requests))
-		for h, n := range l.requests {
-			total += n
-			hosts = append(hosts, h)
-		}
-		sort.Slice(hosts, func(i, j int) bool {
-			ni, nj := l.requests[hosts[i]], l.requests[hosts[j]]
-			return ni > nj || ni == nj && hosts[i] < hosts[j]
-		})
-		var parts []string
-		for i, h := range hosts {
-			if i == limit {
-				parts = append(parts, "…")
-				break
-			}
-			parts = append(parts, fmt.Sprintf("%s (%d)", h, l.requests[h]))
-		}
+	if total, hosts, list := counted(l.requests, limit); total > 0 {
 		lines = append(lines, fmt.Sprintf("sbrt: %d %s to %d %s: %s", total, plural(total, "request"),
-			len(hosts), plural(len(hosts), "host"), strings.Join(parts, ", ")))
+			hosts, plural(hosts, "host"), list))
+	}
+	if total, hosts, list := counted(l.tunnels, limit); total > 0 {
+		lines = append(lines, fmt.Sprintf("sbrt: %d passthrough %s to %d %s: %s", total, plural(total, "tunnel"),
+			hosts, plural(hosts, "host"), list))
 	}
 	if len(l.failures) > 0 {
 		hosts := make([]string, 0, len(l.failures))
@@ -124,6 +118,28 @@ func (l *NetLog) Summary(limit int) []string {
 			" or ignore SSL_CERT_FILE need passthrough", len(hosts), plural(len(hosts), "host"), strings.Join(parts, ", ")))
 	}
 	return lines
+}
+
+func counted(counts map[string]int, limit int) (int, int, string) {
+	total := 0
+	hosts := make([]string, 0, len(counts))
+	for h, n := range counts {
+		total += n
+		hosts = append(hosts, h)
+	}
+	sort.Slice(hosts, func(i, j int) bool {
+		ni, nj := counts[hosts[i]], counts[hosts[j]]
+		return ni > nj || ni == nj && hosts[i] < hosts[j]
+	})
+	var parts []string
+	for i, h := range hosts {
+		if i == limit {
+			parts = append(parts, "…")
+			break
+		}
+		parts = append(parts, fmt.Sprintf("%s (%d)", h, counts[h]))
+	}
+	return total, len(hosts), strings.Join(parts, ", ")
 }
 
 func plural(n int, word string) string {

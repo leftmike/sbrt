@@ -33,6 +33,8 @@ Run flags:
   -e, --env NAME[=VALUE]   pass through or set an environment variable
   -a, --allow-net PATTERN  allow network access to HOST[:PORT]
   -x, --deny-net PATTERN   deny network access to HOST[:PORT]
+      --passthrough-net PATTERN
+                           with --log-net, tunnel HOST[:PORT] without decrypting it
   -c, --config FILE        use this config file instead of ~/.sbrt/sbrt.hcl
       --log-files FILE     log every path the command tries to use
       --log-procs FILE     log the processes the command forks, execs and signals
@@ -159,8 +161,11 @@ func (a *app) cmdRun(args []string) (int, error) {
 		{"e", "env", &flags.Env},
 		{"a", "allow-net", &flags.Allow},
 		{"x", "deny-net", &flags.DenyNet},
+		{"", "passthrough-net", &flags.Passthrough},
 	} {
-		set.Var(listFlag{f.short, f.dst}, f.short, "")
+		if f.short != "" {
+			set.Var(listFlag{f.short, f.dst}, f.short, "")
+		}
 		set.Var(listFlag{f.long, f.dst}, f.long, "")
 	}
 	var configPath onceFlag
@@ -214,7 +219,7 @@ func (a *app) cmdRun(args []string) (int, error) {
 	}
 
 	if *dryRun {
-		return 0, a.printPolicy(cfg, p, *verbose)
+		return 0, a.printPolicy(cfg, p, *verbose, *logNet, *logNetBodies)
 	}
 	if *verbose {
 		for _, s := range p.Skipped {
@@ -275,6 +280,7 @@ func (a *app) cmdRun(args []string) (int, error) {
 				return 0, err
 			}
 			prx.NetLog = &proxy.NetLog{Out: w, BodyLimit: *logNetBodies}
+			prx.Passthrough = p.Passthrough
 		}
 		if *verbose {
 			prx.Log = a.stderr
@@ -340,7 +346,7 @@ func (a *app) loadConfig(explicit string) (*config.Config, error) {
 	return nil, nil
 }
 
-func (a *app) printPolicy(cfg *config.Config, p *policy.Policy, verbose bool) error {
+func (a *app) printPolicy(cfg *config.Config, p *policy.Policy, verbose bool, logNet string, bodies int) error {
 	w := a.stdout
 	file := cfg.File
 	if file == "" {
@@ -396,6 +402,28 @@ func (a *app) printPolicy(cfg *config.Config, p *policy.Policy, verbose bool) er
 	}
 	for _, hp := range p.Deny {
 		fmt.Fprintf(w, "  deny  %s\n", hp)
+	}
+	for _, hp := range p.Passthrough {
+		fmt.Fprintf(w, "  passthrough %s\n", hp)
+	}
+
+	if logNet != "" {
+		fmt.Fprintln(w, "\ntls inspection:")
+		if !p.Inspect {
+			fmt.Fprintln(w, "  (off: no network access is allowed)")
+		} else {
+			fmt.Fprintf(w, "  log    %s (bodies up to %d bytes)\n", a.abs(logNet), bodies)
+			fmt.Fprintf(w, "  ca     %s, bundle %s\n", inner.CACert, inner.CABundle)
+			for _, d := range p.TrustDests {
+				fmt.Fprintf(w, "  bundle over %s\n", d)
+			}
+			var env []string
+			for _, kv := range sandbox.TrustEnv() {
+				k, _, _ := strings.Cut(kv, "=")
+				env = append(env, k)
+			}
+			fmt.Fprintf(w, "  env    %s\n", strings.Join(env, " "))
+		}
 	}
 
 	fmt.Fprintln(w, "\nbwrap command:")

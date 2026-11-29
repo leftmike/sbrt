@@ -84,3 +84,30 @@ node -e "require('https').get('` + url + `/node', r => { r.resume(); console.log
 		}
 	}
 }
+
+func TestSandboxLogNetPassthrough(t *testing.T) {
+	se := newSandboxEnv(t)
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl not installed")
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "direct hello")
+	}))
+	defer srv.Close()
+	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	roots := filepath.Join(se.home, "outside", "roots.pem")
+	se.write(t, roots, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})))
+	se.env = append(se.env, "SSL_CERT_FILE="+roots)
+
+	logPath := filepath.Join(se.proj, "net.log")
+	out, code := se.sh(t, "export NO_PROXY= no_proxy=\ncurl -sSv https://127.0.0.1:"+port+"/ 2>&1 | grep -iE 'issuer:|direct hello'",
+		"-a", "127.0.0.1", "--passthrough-net", "127.0.0.1:"+port, "--log-net", logPath)
+	if !strings.Contains(out, "direct hello") || strings.Contains(out, "sbrt per-run CA") ||
+		!strings.Contains(out, "sbrt: 1 passthrough tunnel to 1 host: 127.0.0.1:"+port) {
+		t.Errorf("exit %d:\n%s", code, out)
+	}
+	b, _ := os.ReadFile(logPath)
+	if !strings.Contains(string(b), `"event":"tunnel"`) || strings.Contains(string(b), `"event":"request"`) {
+		t.Errorf("net.log:\n%s", b)
+	}
+}

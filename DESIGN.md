@@ -19,7 +19,7 @@ Why `sbrt` is built the way it is. Most of these explain code that looks more co
 - **Denied files are `/dev/null` on a `nodev` mount**, so opening them fails with `EACCES`. Denied directories are an empty read-only tmpfs.
 - **Ungranted `$HOME` and cwd are empty read-only directories**, so tools that expect them don't crash and writes fail loudly with `EROFS` instead of vanishing.
 - **Symlinks:** a rule's mount destination is where its path resolves inside the sandbox, walking the mounts already placed. With `~/.ssh -> ~/dotfiles/ssh`, `deny = ["~/.ssh"]` lands on `~/dotfiles/ssh` and hides the keys under both names. Mounting at the symlink itself would make bwrap fail. A deny whose target is outside every grant is skipped; the link dangles, which hides it too.
-- **`/run/sbrt` is reserved** for sbrt's binary and the proxy socket; a grant that would put host files there is an error.
+- **`/run/sbrt` is reserved** for sbrt's binary, the proxy socket and, with `--log-net`, the CA and bundle; a grant that would put host files there is an error.
 
 ## Running inside the sandbox
 
@@ -52,12 +52,26 @@ A classic-BPF program assembled by hand in pure Go (no cgo or libseccomp), passe
 
 ## Network proxy
 
-- **HTTP forward proxy** (CONNECT plus absolute-URI plain HTTP), with no TLS interception. Decisions use the CONNECT target or the URL; the port checked is the destination port, and a `Host` header can't change it.
+- **HTTP forward proxy** (CONNECT plus absolute-URI plain HTTP). Decisions use the CONNECT target or the URL; the port checked is the destination port, and a `Host` header can't change it. TLS is only decrypted with `--log-net` (below).
 - **No DNS lookup for names that can't be allowed.** A name matched by a hostname `deny`, or by no hostname `allow`, is refused without a lookup; otherwise a sandboxed process could leak data through the queries themselves (`<secret>.attacker.example`).
 - **IP and CIDR `allow` entries don't admit hostnames on their own**, since that would mean resolving every name the sandbox asks for. They allow IP-literal requests and unlock private ranges for hostnames a hostname entry already admits.
 - **SSRF and rebinding guard:** after resolving, restricted addresses (loopback, private, link-local and metadata addresses, CGNAT, NAT64 and others) are refused unless an IP or CIDR `allow` entry covers them; a hostname wildcard, even `*`, is never enough. IPv4-mapped addresses are unmapped first. The proxy dials the first allowed address and never re-resolves.
 - **No SOCKS5 and no ssh relay.** Most tools speak HTTP CONNECT, and `sbrt init` hides `~/.ssh` anyway.
 - **Long socket paths:** Unix socket paths are limited to 108 bytes, so with a deep `$HOME` the host binds through `/proc/self/fd/<dirfd>/proxy.sock`.
+
+## TLS inspection
+
+`--log-net` turns the proxy into a TLS-terminating one. It's opt-in because it changes the trust model: the proxy becomes the only thing that verifies server certificates.
+
+- **A new CA for every run, key in memory only.** Only the certificate is written, to the run dir (`~/.sbrt/run/<pid>`, inside the masked `~/.sbrt` and removed at exit). There's no persistent CA to steal, install or forget.
+- **The CA is limited by X.509 name constraints** to the `allow` entries (`*.x.com` becomes `x.com`, `api-*.x.com` widens to `x.com`, `*` leaves DNS unconstrained). A kind with no entries is shut off: DNS names are limited to `invalid`, or all IPs are excluded. Go and OpenSSL enforce these, so even a leaked CA is useless outside the allowed hosts. The CA lasts 30 days, since agent sessions can outlast a day; leaves last 24 hours and are re-minted.
+- **Leaves have no Common Name.** With no DNS SANs (an IP leaf), OpenSSL checks the CN against the DNS constraints, and `CN=127.0.0.1` against `invalid` failed in curl and Node while Go, which ignores the CN, accepted it.
+- **Trust is installed two ways:** the bundle (host roots plus CA) is bound over each system bundle file visible in the sandbox, found by following symlinks as bwrap would, and the usual CA variables point at it. The binding covers tools that read the system file; the variables cover Node, which ships its own roots, and tools that read only a variable. The host roots stay in the bundle so passthrough hosts still verify.
+- **The upstream handshake runs inside the client's** (in `GetConfigForClient`). The upstream sees the client's ALPN list, cut to `h2` and `http/1.1`, and its choice is the only protocol offered back, so both sides always speak the same one. If the upstream certificate fails verification, the client's handshake fails too; there's no fallback to plaintext or to accepting the bad certificate.
+- **The upstream's name is the CONNECT host, never the client's SNI,** and a mismatched SNI is refused. Decrypted requests must carry the same host in `Host` or `:authority`, which also closes domain fronting through an allowed CDN, something the splice path can't see.
+- **Forwarding reuses the upstream connection that was verified,** then dials fresh ones (re-checked against policy) if the upstream closes it. Streaming isn't buffered (`FlushInterval: -1`), compression is passed through untouched, and HTTP upgrades work. A non-HTTP ALPN is refused with a hint to use `passthrough`.
+- **Logging tees bodies** while they're forwarded, keeping only the first N bytes, so a large or streamed body costs no extra memory or latency. gzip is decoded for the log only.
+- **Rejected alternative: `SSLKEYLOGFILE` and packet capture.** Go ignores the variable, Node needs `--tls-keylog`, and there's no capture point: the sandbox has only loopback and a Unix socket.
 
 ## File and process logs
 

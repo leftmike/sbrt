@@ -614,3 +614,29 @@ func TestLogNetBodiesFlag(t *testing.T) {
 		t.Errorf("exit %d: %s", code, ta.errOut)
 	}
 }
+
+func TestDryRunLogNet(t *testing.T) {
+	ta := newTestApp(t)
+	code := ta.main([]string{"--dry-run", "-w", ".", "-a", "example.com:443", "--passthrough-net", "pinned.com",
+		"--log-net", "net.log", "--log-net-bodies", "100", "--", "true"})
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, ta.errOut)
+	}
+	out := ta.out.String()
+	for _, want := range []string{"passthrough pinned.com", "tls inspection:",
+		"log    " + filepath.Join(ta.proj, "net.log") + " (bodies up to 100 bytes)", "ca     /run/sbrt/ca.pem",
+		"env    SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "--ro-bind", "/run/sbrt/ca-bundle.pem"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(ta.proj, "net.log")); err == nil {
+		t.Error("--dry-run created the log file")
+	}
+
+	ta.out.Reset()
+	if code := ta.main([]string{"--dry-run", "-w", ".", "--log-net", "net.log", "--", "true"}); code != 0 ||
+		!strings.Contains(ta.out.String(), "(off: no network access is allowed)") {
+		t.Errorf("exit %d:\n%s", code, ta.out)
+	}
+}

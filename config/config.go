@@ -21,13 +21,14 @@ type Entry struct {
 }
 
 type Config struct {
-	Read    []Entry
-	Write   []Entry
-	Deny    []Entry
-	Env     []Entry
-	Allow   []Entry
-	DenyNet []Entry
-	File    string
+	Read        []Entry
+	Write       []Entry
+	Deny        []Entry
+	Env         []Entry
+	Allow       []Entry
+	DenyNet     []Entry
+	Passthrough []Entry
+	File        string
 }
 
 func (c *Config) Add(o *Config) {
@@ -37,6 +38,7 @@ func (c *Config) Add(o *Config) {
 	c.Env = append(c.Env, o.Env...)
 	c.Allow = append(c.Allow, o.Allow...)
 	c.DenyNet = append(c.DenyNet, o.DenyNet...)
+	c.Passthrough = append(c.Passthrough, o.Passthrough...)
 }
 
 func Dir(home string) string {
@@ -78,6 +80,7 @@ var networkSchema = &hcl.BodySchema{
 	Attributes: []hcl.AttributeSchema{
 		{Name: "allow"},
 		{Name: "deny"},
+		{Name: "passthrough"},
 	},
 }
 
@@ -141,6 +144,11 @@ func Parse(src []byte, filename string) (*Config, error) {
 		}
 		if attr, ok := nc.Attributes["deny"]; ok {
 			if cfg.DenyNet, err = stringList(attr); err != nil {
+				return nil, err
+			}
+		}
+		if attr, ok := nc.Attributes["passthrough"]; ok {
+			if cfg.Passthrough, err = stringList(attr); err != nil {
 				return nil, err
 			}
 		}

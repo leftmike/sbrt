@@ -125,9 +125,11 @@ func TestNetLogSummary(t *testing.T) {
 	}
 	l.write(netRecord{Event: "tls_error", Target: "pin.com:443", Error: "remote error: tls: bad certificate"})
 	l.write(netRecord{Event: "connect", Target: "a.com:443"})
+	l.write(netRecord{Event: "tunnel", Target: "pin.com:443"})
 	s := l.Summary(2)
 	want := []string{
 		"sbrt: 6 requests to 3 hosts: a.com (3), b.com (2), …",
+		"sbrt: 1 passthrough tunnel to 1 host: pin.com (1)",
 		"sbrt: TLS interception failed for 1 host: pin.com (remote error: tls: bad certificate); " +
 			"clients that pin certificates or ignore SSL_CERT_FILE need passthrough",
 	}

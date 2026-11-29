@@ -412,3 +412,57 @@ func TestInterceptLogsHeadersAndBodies(t *testing.T) {
 		t.Errorf("big response: %+v", r.RespBody)
 	}
 }
+
+func TestPassthrough(t *testing.T) {
+	e := newMITM(t, echoHandler())
+	e.proxy.Passthrough = patterns(t, "example.com:"+e.port)
+	pool := x509.NewCertPool()
+	pool.AddCert(e.upstream.Certificate())
+	e.trustCA = pool
+	c := e.client(false)
+	resp, err := c.Get(e.url("/pinned"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), "/pinned") || resp.TLS.PeerCertificates[0].Issuer.CommonName == "sbrt per-run CA" {
+		t.Errorf("body %q, issuer %s", body, resp.TLS.PeerCertificates[0].Issuer)
+	}
+	c.Transport.(*http.Transport).CloseIdleConnections()
+
+	var tunnels []netRecord
+	deadline := time.Now().Add(5 * time.Second)
+	for len(tunnels) == 0 && time.Now().Before(deadline) {
+		tunnels = events(e.log.records(t), "tunnel")
+		time.Sleep(10 * time.Millisecond)
+	}
+	all := e.log.records(t)
+	if len(events(all, "request")) != 0 || len(events(all, "connect")) != 0 {
+		t.Errorf("passthrough traffic was decrypted: %+v", all)
+	}
+	if len(tunnels) != 1 || tunnels[0].Target != "example.com:"+e.port || tunnels[0].Sent == 0 || tunnels[0].Received == 0 {
+		t.Errorf("tunnels: %+v", tunnels)
+	}
+}
+
+func TestPassthroughMatch(t *testing.T) {
+	p := &Proxy{Passthrough: patterns(t, "*.pinned.com", "bank.com:443", "10.0.0.0/8")}
+	for _, c := range []struct {
+		host, port string
+		want       bool
+	}{
+		{"api.pinned.com", "443", true},
+		{"API.Pinned.com.", "8443", true},
+		{"pinned.com", "443", false},
+		{"bank.com", "443", true},
+		{"bank.com", "8443", false},
+		{"10.1.2.3", "443", true},
+		{"11.1.2.3", "443", false},
+		{"other.com", "443", false},
+	} {
+		if got := p.passthrough(c.host, c.port); got != c.want {
+			t.Errorf("%s:%s: got %v", c.host, c.port, got)
+		}
+	}
+}

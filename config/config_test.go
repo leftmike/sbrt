@@ -35,6 +35,7 @@ env   = ["PATH", "CI=1"]
 network {
   allow = ["github.com:443"]
   deny  = ["gist.github.com"]
+  passthrough = ["pinned.example.com"]
 }
 `
 	cfg, err := Parse([]byte(src), "/x/sbrt.hcl")
@@ -50,6 +51,7 @@ network {
 		{values(cfg.Env), []string{"PATH", "CI=1"}},
 		{values(cfg.Allow), []string{"github.com:443"}},
 		{values(cfg.DenyNet), []string{"gist.github.com"}},
+		{values(cfg.Passthrough), []string{"pinned.example.com"}},
 	}
 	for i, c := range checks {
 		if !eq(c.got, c.want) {
