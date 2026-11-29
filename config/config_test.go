@@ -140,8 +140,11 @@ func TestInitTemplate(t *testing.T) {
 	if !eq(values(cfg.Env), baseEnv) {
 		t.Errorf("env: %v", values(cfg.Env))
 	}
-	if len(cfg.Allow) != 0 || len(cfg.DenyNet) != 0 {
+	if len(cfg.Allow) != 0 || len(cfg.DenyNet) != 0 || len(cfg.Passthrough) != 0 {
 		t.Errorf("network should be empty")
+	}
+	if !strings.Contains(src, "passthrough = [") {
+		t.Errorf("template should show passthrough")
 	}
 	if !strings.Contains(src, "version = 1") {
 		t.Errorf("template should set version explicitly")

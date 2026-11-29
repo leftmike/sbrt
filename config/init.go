@@ -68,6 +68,10 @@ func InitTemplate(goos string, exists func(string) bool) string {
 	w("  deny = [\n")
 	w("    # \"gist.github.com\",\n")
 	w("  ]\n")
+	w("  # With --log-net, tunnel these without decrypting (certificate pinning, client certificates).\n")
+	w("  passthrough = [\n")
+	w("    # \"*.pinned.example.com\",\n")
+	w("  ]\n")
 	w("}\n")
 	return b.String()
 }

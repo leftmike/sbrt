@@ -34,6 +34,7 @@ type Proxy struct {
 
 	conns   atomic.Uint64
 	mu      sync.Mutex
+	tunnels map[net.Conn]struct{}
 	blocked map[string]int
 	server  *http.Server
 	closed  bool
@@ -237,6 +238,7 @@ func (p *Proxy) Serve(l net.Listener) error {
 				return p.connect(ctx, addr)
 			},
 			ForceAttemptHTTP2:     false,
+			DisableCompression:    true,
 			MaxIdleConns:          32,
 			IdleConnTimeout:       90 * time.Second,
 			ResponseHeaderTimeout: 0,
@@ -282,15 +284,43 @@ func (p *Proxy) Serve(l net.Listener) error {
 	return err
 }
 
-// Close may run before Serve has started; Serve then returns at once.
+// Close may run before Serve has started; Serve then returns at once. It also
+// closes open tunnels, which http.Server.Close leaves alone once hijacked.
 func (p *Proxy) Close() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.closed = true
+	for c := range p.tunnels {
+		c.Close()
+	}
+	p.tunnels = nil
 	if p.server == nil {
 		return nil
 	}
 	return p.server.Close()
+}
+
+func (p *Proxy) track(conns ...net.Conn) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return false
+	}
+	if p.tunnels == nil {
+		p.tunnels = map[net.Conn]struct{}{}
+	}
+	for _, c := range conns {
+		p.tunnels[c] = struct{}{}
+	}
+	return true
+}
+
+func (p *Proxy) untrack(conns ...net.Conn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, c := range conns {
+		delete(p.tunnels, c)
+	}
 }
 
 func writeError(w http.ResponseWriter, err error) {
@@ -319,6 +349,12 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		upstream.Close()
 		return
 	}
+	if !p.track(client, upstream) {
+		client.Close()
+		upstream.Close()
+		return
+	}
+	defer p.untrack(client, upstream)
 	if _, err := client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 		client.Close()
 		upstream.Close()

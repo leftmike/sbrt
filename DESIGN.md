@@ -52,7 +52,7 @@ A classic-BPF program assembled by hand in pure Go (no cgo or libseccomp), passe
 
 ## Network proxy
 
-- **HTTP forward proxy** (CONNECT plus absolute-URI plain HTTP). Decisions use the CONNECT target or the URL; the port checked is the destination port, and a `Host` header can't change it. TLS is only decrypted with `--log-net` (below).
+- **HTTP forward proxy** (CONNECT plus absolute-URI plain HTTP). Decisions use the CONNECT target or the URL; the port checked is the destination port, and a `Host` header can't change it (Go ignores it on absolute-URI requests, and the URL's host is forwarded). Plain HTTP passes through with `DisableCompression`, since Go's transport would otherwise add `Accept-Encoding: gzip` and decompress the response itself. TLS is only decrypted with `--log-net` (below).
 - **No DNS lookup for names that can't be allowed.** A name matched by a hostname `deny`, or by no hostname `allow`, is refused without a lookup; otherwise a sandboxed process could leak data through the queries themselves (`<secret>.attacker.example`).
 - **IP and CIDR `allow` entries don't admit hostnames on their own**, since that would mean resolving every name the sandbox asks for. They allow IP-literal requests and unlock private ranges for hostnames a hostname entry already admits.
 - **SSRF and rebinding guard:** after resolving, restricted addresses (loopback, private, link-local and metadata addresses, CGNAT, NAT64 and others) are refused unless an IP or CIDR `allow` entry covers them; a hostname wildcard, even `*`, is never enough. IPv4-mapped addresses are unmapped first. The proxy dials the first allowed address and never re-resolves.
