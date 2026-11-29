@@ -268,28 +268,28 @@ func TestExitLoggedOnceWhateverTheOrder(t *testing.T) {
 	}
 
 	c := start(false)
-	tr.mu.Lock()
-	tr.exited[uint32(c.Process.Pid)] = true
-	tr.mu.Unlock()
-	tr.emit(Record{Kind: KindProc, Pid: uint32(c.Process.Pid), Event: "exit", Status: "status=3"})
+	st, ok := readStat(uint32(c.Process.Pid))
+	if !ok {
+		t.Fatal("no stat for a running process")
+	}
+	tr.logExit(uint32(c.Process.Pid), 1, st.start, "status=3")
 	tr.watch(uint32(c.Process.Pid), 1)
 	c.Wait()
 	time.Sleep(200 * time.Millisecond)
 	if l := lines(c.Process.Pid); len(l) != 1 {
-		t.Errorf("exit_group already logged it, so the pidfd watcher must not log it again: %v", l)
+		t.Errorf("the wait trap already logged it, so the pidfd watcher must not log it again: %v", l)
+	}
+	tr.logExit(uint32(c.Process.Pid), 1, st.start+1, "status=4")
+	if l := lines(c.Process.Pid); len(l) != 2 {
+		t.Errorf("a recycled pid is a new process and gets its own exit: %v", l)
 	}
 
 	tr.command = 424242
-	tr.mu.Lock()
-	tr.exited[424242] = true
-	tr.mu.Unlock()
 	tr.commandExited(syscall.WaitStatus(3 << 8))
-	if l := lines(424242); len(l) != 0 {
-		t.Errorf("the command's exit_group was already logged: %v", l)
-	}
 	tr.commandExited(syscall.WaitStatus(9))
-	if l := lines(424242); len(l) != 1 || !strings.Contains(l[0], `"status":"signal=9"`) {
-		t.Errorf("a command killed by a signal never calls exit_group, so wait4 reports it: %v", l)
+	if l := lines(424242); len(l) != 2 || !strings.Contains(l[0], `"status":"status=3"`) ||
+		!strings.Contains(l[1], `"status":"signal=9"`) {
+		t.Errorf("__inner's wait4 reports the command's own exit: %v", l)
 	}
 }
 

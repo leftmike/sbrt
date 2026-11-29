@@ -36,7 +36,6 @@ type Proc struct {
 	Sig    int
 	PidFD  bool
 	Clone3 bool
-	Code   int
 }
 
 const (
@@ -44,6 +43,7 @@ const (
 	EventFork   = "fork"
 	EventSignal = "signal"
 	EventExit   = "exit"
+	EventReap   = "reap"
 
 	cloneThread = 0x10000
 )
@@ -60,8 +60,8 @@ func fork(name string, flags int) Proc {
 	return Proc{Name: name, Event: EventFork, Argv: -1, Flags: flags, Target: -1, Sig: -1}
 }
 
-func exitGroup() Proc {
-	return Proc{Name: "exit_group", Event: EventExit, Argv: -1, Flags: -1, Target: -1, Sig: -1, Code: 0}
+func reap(name string) Proc {
+	return Proc{Name: name, Event: EventReap, Argv: -1, Flags: -1, Target: -1, Sig: -1}
 }
 
 func signal(name string, target, sig int) Proc {
@@ -85,10 +85,11 @@ var traceX86_64 = traceTable{
 		57:  fork("fork", -1),
 		58:  fork("vfork", -1),
 		59:  exec(CWD, 0, 1),
+		61:  reap("wait4"),
 		62:  signal("kill", 0, 1),
 		200: signal("tkill", 0, 1),
-		231: exitGroup(),
 		234: signal("tgkill", 1, 2),
+		247: reap("waitid"),
 		322: exec(0, 1, 2),
 		424: {Name: "pidfd_send_signal", Event: EventSignal, Argv: -1, Flags: -1, Target: 0, Sig: 1, PidFD: true},
 		435: {Name: "clone3", Event: EventFork, Argv: -1, Flags: 0, Target: -1, Sig: -1, Clone3: true},
@@ -143,12 +144,13 @@ var traceARM64 = traceTable{
 	ioUringSet: 425,
 	clone:      220,
 	procs: map[uint32]Proc{
-		94:  exitGroup(),
+		95:  reap("waitid"),
 		129: signal("kill", 0, 1),
 		130: signal("tkill", 0, 1),
 		131: signal("tgkill", 1, 2),
 		220: fork("clone", 0),
 		221: exec(CWD, 0, 1),
+		260: reap("wait4"),
 		281: exec(0, 1, 2),
 		424: {Name: "pidfd_send_signal", Event: EventSignal, Argv: -1, Flags: -1, Target: 0, Sig: 1, PidFD: true},
 		435: {Name: "clone3", Event: EventFork, Argv: -1, Flags: 0, Target: -1, Sig: -1, Clone3: true},

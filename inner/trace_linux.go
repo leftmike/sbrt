@@ -121,14 +121,26 @@ type tracer struct {
 	command int
 	mu      sync.Mutex
 	enc     *json.Encoder
-	watched map[uint32]uint32
-	exited  map[uint32]bool
+	watched map[uint32]watchInfo
+	pidfds  map[int32]watchInfo
+	exited  map[procKey]bool
 	epoll   int
 }
 
+type watchInfo struct {
+	pid, ppid uint32
+	start     uint64
+}
+
+// procKey names a process by pid and start time, so a recycled pid is a new process.
+type procKey struct {
+	pid   uint32
+	start uint64
+}
+
 func newTracer(out io.Writer, files, procs bool, command int) (*tracer, error) {
-	t := &tracer{enc: json.NewEncoder(out), command: command, watched: map[uint32]uint32{},
-		exited: map[uint32]bool{}, epoll: -1}
+	t := &tracer{enc: json.NewEncoder(out), command: command, watched: map[uint32]watchInfo{},
+		pidfds: map[int32]watchInfo{}, exited: map[procKey]bool{}, epoll: -1}
 	var err error
 	if files {
 		if t.files, err = seccomp.TracedSyscalls(runtime.GOARCH); err != nil {
@@ -176,32 +188,176 @@ func (t *tracer) serve(listener int) {
 			}
 		}
 		if p, ok := t.procs[nr]; ok {
-			if rec, ok := procRecord(n.Pid, n.Data.Args, p); ok {
+			if p.Event == seccomp.EventReap {
+				if t.reapNow(listener, n, p) {
+					continue
+				}
+			} else if rec, ok := procRecord(n.Pid, n.Data.Args, p); ok {
 				records = append(records, rec)
 			}
 		}
 
 		id := n.ID
-		valid := ioctl(listener, unix.SECCOMP_IOCTL_NOTIF_ID_VALID, unsafe.Pointer(&id)) == 0
-		resp := seccompNotifResp{ID: n.ID, Flags: unix.SECCOMP_USER_NOTIF_FLAG_CONTINUE}
-		ioctl(listener, unix.SECCOMP_IOCTL_NOTIF_SEND, unsafe.Pointer(&resp))
-
-		if valid && len(records) > 0 {
-			for _, r := range records {
-				if r.Kind == KindProc && r.Event == seccomp.EventExit {
-					t.mu.Lock()
-					t.exited[r.Pid] = true
-					t.mu.Unlock()
-				}
-			}
+		if ioctl(listener, unix.SECCOMP_IOCTL_NOTIF_ID_VALID, unsafe.Pointer(&id)) == 0 && len(records) > 0 {
 			t.emit(records...)
 			for _, r := range records {
-				if r.Kind == KindProc && r.Event != seccomp.EventExit {
+				if r.Kind == KindProc {
 					t.watch(r.Pid, r.PPid)
+				}
+				if r.Kind == KindProc && r.Event == seccomp.EventSignal && r.Target > 1 {
+					t.watch(uint32(r.Target), parentPid(uint32(r.Target)))
 				}
 			}
 		}
+		respond(listener, n.ID)
 	}
+}
+
+func respond(listener int, id uint64) {
+	resp := seccompNotifResp{ID: id, Flags: unix.SECCOMP_USER_NOTIF_FLAG_CONTINUE}
+	ioctl(listener, unix.SECCOMP_IOCTL_NOTIF_SEND, unsafe.Pointer(&resp))
+}
+
+// reapNow handles wait4 and waitid. Children that are already zombies are
+// logged before the call continues. A blocking wait whose children are all
+// still running is held until one of them exits (or stops, with WUNTRACED),
+// since the kernel would otherwise reap it with no notification. WCONTINUED
+// waits aren't held, because a continue can't be seen in /proc. It returns true when
+// the wait is held and the reply is left to holdWait.
+func (t *tracer) reapNow(listener int, n seccompNotif, p seccomp.Proc) bool {
+	waiter := threadGroup(n.Pid)
+	if waiter == 0 {
+		return false
+	}
+	kids, opts := waitable(waiter, n.Pid, n.Data.Args, p)
+	untraced := opts&unix.WUNTRACED != 0
+	hold := opts&(unix.WNOHANG|unix.WCONTINUED) == 0 && len(kids) > 0
+	for _, k := range kids {
+		if st, ok := readStat(k); !ok || st.zombie || untraced && st.stopped() {
+			hold = false
+			break
+		}
+	}
+	if !hold {
+		for _, k := range kids {
+			awaitDying(k)
+		}
+		t.logZombieChildren(waiter)
+		return false
+	}
+	go t.holdWait(listener, n.ID, waiter, n.Pid, n.Data.Args, p, untraced)
+	return true
+}
+
+// awaitDying gives a child that is already exiting, or has a fatal signal
+// pending, up to 100 ms to become a zombie, so that a non-blocking wait right
+// after a kill doesn't reap it before it's logged.
+func awaitDying(pid uint32) {
+	st, ok := readStat(pid)
+	if !ok || st.zombie || st.flags&pfExiting == 0 && !fatalPending(pid) {
+		return
+	}
+	fd, err := unix.PidfdOpen(int(pid), 0)
+	if err != nil {
+		return
+	}
+	unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 100)
+	unix.Close(fd)
+}
+
+const pfExiting = 0x4
+
+// nonFatal are the signals whose default action is to ignore or stop.
+const nonFatal = 1<<(unix.SIGCHLD-1) | 1<<(unix.SIGCONT-1) | 1<<(unix.SIGURG-1) | 1<<(unix.SIGWINCH-1) |
+	1<<(unix.SIGSTOP-1) | 1<<(unix.SIGTSTP-1) | 1<<(unix.SIGTTIN-1) | 1<<(unix.SIGTTOU-1)
+
+func fatalPending(pid uint32) bool {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return false
+	}
+	m := map[string]uint64{}
+	for _, line := range strings.Split(string(b), "\n") {
+		if k, v, ok := strings.Cut(line, ":"); ok {
+			if n, err := strconv.ParseUint(strings.TrimSpace(v), 16, 64); err == nil {
+				m[k] = n
+			}
+		}
+	}
+	pending := (m["SigPnd"] | m["ShdPnd"]) &^ m["SigBlk"] &^ m["SigIgn"] &^ m["SigCgt"] &^ nonFatal
+	return pending != 0
+}
+
+func (t *tracer) holdWait(listener int, id uint64, waiter, tid uint32, args [6]uint64, p seccomp.Proc,
+	untraced bool) {
+	defer respond(listener, id)
+	for {
+		kids, _ := waitable(waiter, tid, args, p)
+		if len(kids) == 0 {
+			return
+		}
+		var fds []unix.PollFd
+		changed := false
+		for _, k := range kids {
+			st, ok := readStat(k)
+			if !ok || st.zombie || untraced && st.stopped() {
+				changed = true
+				break
+			}
+			if fd, err := unix.PidfdOpen(int(k), 0); err == nil {
+				fds = append(fds, unix.PollFd{Fd: int32(fd), Events: unix.POLLIN})
+			}
+		}
+		if !changed {
+			unix.Poll(fds, 50)
+		}
+		for _, fd := range fds {
+			unix.Close(int(fd.Fd))
+		}
+		if changed {
+			t.logZombieChildren(waiter)
+			return
+		}
+		valid := id
+		if ioctl(listener, unix.SECCOMP_IOCTL_NOTIF_ID_VALID, unsafe.Pointer(&valid)) != 0 {
+			return
+		}
+	}
+}
+
+// waitable lists the children a wait4 or waitid call would accept, and its options.
+func waitable(waiter, tid uint32, args [6]uint64, p seccomp.Proc) ([]uint32, int) {
+	want := int64(-1)
+	var opts int
+	switch p.Name {
+	case "wait4":
+		if pid := int32(args[0]); pid > 0 {
+			want = int64(pid)
+		}
+		opts = int(int32(args[2]))
+	case "waitid":
+		switch args[0] {
+		case unix.P_PID:
+			want = int64(int32(args[1]))
+		case unix.P_PIDFD:
+			target, ok := pidfdTarget(tid, int32(args[1]))
+			if !ok {
+				return nil, opts
+			}
+			want = int64(target)
+		}
+		opts = int(int32(args[3]))
+	}
+	kids := children(waiter)
+	if want < 0 {
+		return kids, opts
+	}
+	for _, k := range kids {
+		if int64(k) == want {
+			return []uint32{k}, opts
+		}
+	}
+	return nil, opts
 }
 
 func procRecord(tid uint32, args [6]uint64, p seccomp.Proc) (Record, bool) {
@@ -229,8 +385,6 @@ func procRecord(tid uint32, args [6]uint64, p seccomp.Proc) (Record, bool) {
 		} else if p.Flags >= 0 {
 			rec.Flags = args[p.Flags]
 		}
-	case seccomp.EventExit:
-		rec.Status = "status=" + strconv.Itoa(int(args[p.Code]&0xff))
 	case seccomp.EventSignal:
 		rec.Signal = int(int32(args[p.Sig]))
 		if p.PidFD {
@@ -265,20 +419,28 @@ func (t *tracer) watch(pid, ppid uint32) {
 	if int(pid) == t.command || t.epoll < 0 {
 		return
 	}
-	t.mu.Lock()
-	if _, ok := t.watched[pid]; ok {
-		t.mu.Unlock()
-		return
-	}
-	t.watched[pid] = ppid
-	t.mu.Unlock()
-
 	fd, err := unix.PidfdOpen(int(pid), 0)
 	if err != nil {
 		return
 	}
-	ev := unix.EpollEvent{Events: unix.EPOLLIN, Fd: int32(fd), Pad: int32(pid)}
+	st, ok := readStat(pid)
+	t.mu.Lock()
+	if w, seen := t.watched[pid]; !ok || st.zombie || seen && w.start == st.start {
+		t.mu.Unlock()
+		unix.Close(fd)
+		return
+	}
+	w := watchInfo{pid: pid, ppid: ppid, start: st.start}
+	t.watched[pid] = w
+	t.pidfds[int32(fd)] = w
+	t.mu.Unlock()
+
+	ev := unix.EpollEvent{Events: unix.EPOLLIN, Fd: int32(fd)}
 	if unix.EpollCtl(t.epoll, unix.EPOLL_CTL_ADD, fd, &ev) != nil {
+		t.mu.Lock()
+		delete(t.pidfds, int32(fd))
+		delete(t.watched, pid)
+		t.mu.Unlock()
 		unix.Close(fd)
 	}
 }
@@ -294,28 +456,127 @@ func (t *tracer) watchExits() {
 			return
 		}
 		for _, ev := range events[:n] {
-			pid := uint32(ev.Pad)
 			unix.EpollCtl(t.epoll, unix.EPOLL_CTL_DEL, int(ev.Fd), nil)
-			unix.Close(int(ev.Fd))
 			t.mu.Lock()
-			ppid := t.watched[pid]
-			done := t.exited[pid]
+			w := t.pidfds[ev.Fd]
+			delete(t.pidfds, ev.Fd)
 			t.mu.Unlock()
-			if !done {
-				t.emit(Record{Kind: KindProc, Pid: pid, PPid: ppid, Event: "exit", Status: zombieStatus(pid)})
+			unix.Close(int(ev.Fd))
+			status := "?"
+			if st, ok := readStat(w.pid); ok && st.zombie && st.start == w.start && st.status != "" {
+				status = st.status
 			}
+			t.logExit(w.pid, w.ppid, w.start, status)
+			t.mu.Lock()
+			if cur, ok := t.watched[w.pid]; ok && cur.start == w.start {
+				delete(t.watched, w.pid)
+			}
+			t.mu.Unlock()
 		}
 	}
 }
 
-func (t *tracer) commandExited(ws syscall.WaitStatus) {
+// logExit logs each process's exit once, whichever of the wait trap, the pidfd
+// watcher and __inner's own reaping sees it first.
+func (t *tracer) logExit(pid, ppid uint32, start uint64, status string) {
+	k := procKey{pid, start}
 	t.mu.Lock()
-	done := t.exited[uint32(t.command)]
-	t.mu.Unlock()
-	if t.procs == nil || done && !ws.Signaled() {
+	if t.exited[k] {
+		t.mu.Unlock()
 		return
 	}
-	t.emit(Record{Kind: KindProc, Pid: uint32(t.command), PPid: 1, Event: "exit", Status: formatStatus(ws)})
+	t.exited[k] = true
+	if w, ok := t.watched[pid]; ok && w.start == start && ppid <= 1 {
+		ppid = w.ppid
+	}
+	t.mu.Unlock()
+	t.emit(Record{Kind: KindProc, Pid: pid, PPid: ppid, Event: seccomp.EventExit, Status: status})
+}
+
+func (t *tracer) logZombie(pid, ppid uint32) {
+	if st, ok := readStat(pid); ok && st.zombie && st.status != "" {
+		t.logExit(pid, ppid, st.start, st.status)
+	}
+}
+
+// logZombieChildren runs before a wait4 or waitid continues, while the
+// children it may reap are still zombies with their exit status in /proc.
+func (t *tracer) logZombieChildren(pid uint32) {
+	for _, c := range children(pid) {
+		t.logZombie(c, pid)
+	}
+}
+
+func children(pid uint32) []uint32 {
+	var kids []uint32
+	files, _ := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/children", pid))
+	for _, f := range files {
+		b, _ := os.ReadFile(f)
+		for _, c := range strings.Fields(string(b)) {
+			if n, err := strconv.ParseUint(c, 10, 32); err == nil {
+				kids = append(kids, uint32(n))
+			}
+		}
+	}
+	if len(files) > 0 {
+		return kids
+	}
+	entries, _ := os.ReadDir("/proc")
+	for _, e := range entries {
+		if n, err := strconv.ParseUint(e.Name(), 10, 32); err == nil {
+			if st, ok := readStat(uint32(n)); ok && st.ppid == pid {
+				kids = append(kids, uint32(n))
+			}
+		}
+	}
+	return kids
+}
+
+// peekChild waits for a child of __inner to change state without reaping it,
+// so an orphan reparented to __inner is logged while it's still a zombie.
+func (t *tracer) peekChild(stopped bool) (int, error) {
+	var info unix.Siginfo
+	opts := unix.WEXITED | unix.WNOWAIT
+	if stopped {
+		opts |= unix.WSTOPPED
+	}
+	if err := unix.Waitid(unix.P_ALL, 0, &info, opts, nil); err != nil {
+		return -1, err
+	}
+	pid := siginfoPid(&info)
+	if pid != t.command {
+		t.logZombie(uint32(pid), 1)
+	}
+	return pid, nil
+}
+
+// drainOrphans logs and reaps orphans that are already zombies when the
+// command exits, without waiting for the ones still running.
+func (t *tracer) drainOrphans() {
+	for {
+		var info unix.Siginfo
+		if unix.Waitid(unix.P_ALL, 0, &info, unix.WEXITED|unix.WNOWAIT|unix.WNOHANG, nil) != nil {
+			return
+		}
+		pid := siginfoPid(&info)
+		if pid == 0 {
+			return
+		}
+		t.logZombie(uint32(pid), 1)
+		var ws syscall.WaitStatus
+		syscall.Wait4(pid, &ws, syscall.WNOHANG, nil)
+	}
+}
+
+func siginfoPid(info *unix.Siginfo) int {
+	return int(*(*int32)(unsafe.Add(unsafe.Pointer(info), 16)))
+}
+
+func (t *tracer) commandExited(ws syscall.WaitStatus) {
+	if t.procs == nil {
+		return
+	}
+	t.emit(Record{Kind: KindProc, Pid: uint32(t.command), PPid: 1, Event: seccomp.EventExit, Status: formatStatus(ws)})
 }
 
 func formatStatus(ws syscall.WaitStatus) string {
@@ -325,26 +586,42 @@ func formatStatus(ws syscall.WaitStatus) string {
 	return "status=" + strconv.Itoa(ws.ExitStatus())
 }
 
-// zombieStatus reads the exit code from /proc/<pid>/stat (field 52) while the
-// process is a zombie; once its parent has reaped it, the status is gone.
-func zombieStatus(pid uint32) string {
+type procStat struct {
+	state  byte
+	flags  uint64
+	zombie bool
+	ppid   uint32
+	start  uint64
+	status string
+}
+
+func (st procStat) stopped() bool { return st.state == 'T' || st.state == 't' }
+
+// readStat parses /proc/<pid>/stat: state, ppid, start time and, for a
+// zombie, the exit status (field 52), which is gone once it's reaped.
+func readStat(pid uint32) (procStat, bool) {
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		return "?"
+		return procStat{}, false
 	}
 	i := bytes.LastIndexByte(b, ')')
 	if i < 0 {
-		return "?"
+		return procStat{}, false
 	}
-	fields := strings.Fields(string(b[i+1:]))
-	if len(fields) < 50 || fields[0] != "Z" {
-		return "?"
+	f := strings.Fields(string(b[i+1:]))
+	if len(f) < 50 {
+		return procStat{}, false
 	}
-	code, err := strconv.Atoi(fields[49])
-	if err != nil {
-		return "?"
+	ppid, _ := strconv.ParseUint(f[1], 10, 32)
+	start, _ := strconv.ParseUint(f[19], 10, 64)
+	flags, _ := strconv.ParseUint(f[6], 10, 64)
+	st := procStat{state: f[0][0], flags: flags, zombie: f[0] == "Z", ppid: uint32(ppid), start: start}
+	if st.zombie {
+		if code, err := strconv.Atoi(f[49]); err == nil {
+			st.status = formatStatus(syscall.WaitStatus(code))
+		}
 	}
-	return formatStatus(syscall.WaitStatus(code))
+	return st, true
 }
 
 func statusField(pid uint32, field string) uint32 {

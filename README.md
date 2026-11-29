@@ -1,6 +1,6 @@
 # sbrt
 
-`sbrt` runs a command, typically a coding agent, in a sandbox where nothing is allowed unless you allow it:
+`sbrt` runs a command, typically an agent, in a sandbox where nothing is allowed unless you allow it:
 
 - **Filesystem:** no host path is visible unless granted `read` or `write`. `deny` hides paths inside a grant.
 - **Network:** no direct network access. Connections go through a proxy run by `sbrt`, which only lets through hosts on your allow list.

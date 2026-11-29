@@ -145,8 +145,18 @@ flags:
 		waitOpts = syscall.WUNTRACED
 	}
 	for {
+		wpid := -1
+		if tr != nil && tr.procs != nil {
+			p, err := tr.peekChild(jobControl)
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			if err == nil {
+				wpid = p
+			}
+		}
 		var ws syscall.WaitStatus
-		pid, err := syscall.Wait4(-1, &ws, waitOpts, nil)
+		pid, err := syscall.Wait4(wpid, &ws, waitOpts, nil)
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
@@ -161,7 +171,8 @@ flags:
 			relayStop(proc.Pid, stopped, resume)
 			continue
 		}
-		if tr != nil {
+		if tr != nil && tr.procs != nil {
+			tr.drainOrphans()
 			tr.commandExited(ws)
 		}
 		if ws.Signaled() {
