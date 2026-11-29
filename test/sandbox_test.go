@@ -1,6 +1,6 @@
 //go:build linux
 
-package main
+package test
 
 import (
 	"bufio"
@@ -29,7 +29,7 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	sbrtBin = filepath.Join(dir, "sbrt")
-	if out, err := exec.Command("go", "build", "-o", sbrtBin, ".").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-o", sbrtBin, "..").CombinedOutput(); err != nil {
 		os.Stderr.Write(out)
 		panic(err)
 	}
