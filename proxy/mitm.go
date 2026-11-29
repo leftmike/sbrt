@@ -53,9 +53,45 @@ func connID(ctx context.Context) uint64 {
 	return id
 }
 
+type exchange struct {
+	rec     netRecord
+	logging bool
+	limit   int
+	req     *capture
+	resp    *capture
+	reqEnc  string
+	respEnc string
+	status  int
+	err     error
+}
+
+func (p *Proxy) begin(r *http.Request, target, rawURL string) (*exchange, *http.Request) {
+	x := &exchange{logging: p.NetLog != nil}
+	if x.logging {
+		x.limit = p.NetLog.BodyLimit
+		x.rec = netRecord{Time: time.Now(), Conn: connID(r.Context()), Event: "request", Target: target,
+			Proto: r.Proto, Method: r.Method, URL: redactURL(rawURL), ReqHeaders: redactHeaders(r.Header)}
+		if r.Body != nil && r.Body != http.NoBody {
+			x.req, x.reqEnc = &capture{limit: x.limit}, r.Header.Get("Content-Encoding")
+			r.Body = &captureBody{ReadCloser: r.Body, c: x.req}
+		}
+	}
+	return x, r.WithContext(context.WithValue(r.Context(), exchangeKey{}, x))
+}
+
 func recordStatus(resp *http.Response) error {
-	if x, ok := resp.Request.Context().Value(exchangeKey{}).(*exchange); ok {
-		x.status = resp.StatusCode
+	x, ok := resp.Request.Context().Value(exchangeKey{}).(*exchange)
+	if !ok {
+		return nil
+	}
+	x.status = resp.StatusCode
+	if !x.logging {
+		return nil
+	}
+	x.rec.RespHeaders = redactHeaders(resp.Header)
+	if resp.StatusCode != http.StatusSwitchingProtocols && resp.Body != nil && resp.Body != http.NoBody {
+		x.resp, x.respEnc = &capture{limit: x.limit}, resp.Header.Get("Content-Encoding")
+		resp.Body = &captureBody{ReadCloser: resp.Body, c: x.resp}
 	}
 	return nil
 }
@@ -67,9 +103,28 @@ func recordError(w http.ResponseWriter, r *http.Request, err error) {
 	writeError(w, err)
 }
 
-type exchange struct {
-	status int
-	err    error
+func (p *Proxy) finish(x *exchange) {
+	if !x.logging {
+		return
+	}
+	rec := x.rec
+	rec.Status, rec.Millis = x.status, time.Since(rec.Time).Milliseconds()
+	if x.err != nil {
+		rec.Error = x.err.Error()
+		var de *deniedError
+		if errors.As(x.err, &de) {
+			rec.Status = http.StatusForbidden
+		} else {
+			rec.Status = http.StatusBadGateway
+		}
+	}
+	if x.req != nil {
+		rec.ReqBody = x.req.body(x.reqEnc)
+	}
+	if x.resp != nil {
+		rec.RespBody = x.resp.body(x.respEnc)
+	}
+	p.NetLog.write(rec)
 }
 
 func sameHost(a, b string) bool {
@@ -135,7 +190,10 @@ func (p *Proxy) intercept(conn uint64, client net.Conn, upstream net.Conn, host,
 		upstream.Close()
 		return
 	}
-	proto := tc.ConnectionState().NegotiatedProtocol
+	state := tc.ConnectionState()
+	proto := state.NegotiatedProtocol
+	p.NetLog.write(netRecord{Time: time.Now(), Conn: conn, Event: "connect", Target: target,
+		Addr: upstream.RemoteAddr().String(), TLS: tls.VersionName(state.Version), ALPN: proto})
 
 	var mu sync.Mutex
 	first := up
@@ -184,12 +242,15 @@ func (p *Proxy) intercept(conn uint64, client net.Conn, upstream net.Conn, host,
 	var closeOnce sync.Once
 	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			p.serveIntercepted(conn, target, host, port, rp, w, r)
+			p.serveIntercepted(target, host, port, rp, w, r)
 		}),
 		ConnState: func(_ net.Conn, s http.ConnState) {
 			if s == http.StateClosed || s == http.StateHijacked {
 				closeOnce.Do(func() { close(l.done) })
 			}
+		},
+		ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
+			return context.WithValue(ctx, connKey{}, conn)
 		},
 		ReadHeaderTimeout: handshakeTimeout,
 	}
@@ -202,10 +263,9 @@ func (p *Proxy) intercept(conn uint64, client net.Conn, upstream net.Conn, host,
 	mu.Unlock()
 }
 
-func (p *Proxy) serveIntercepted(conn uint64, target, host, port string, rp *httputil.ReverseProxy,
+func (p *Proxy) serveIntercepted(target, host, port string, rp *httputil.ReverseProxy,
 	w http.ResponseWriter, r *http.Request) {
-	rec := netRecord{Time: time.Now(), Conn: conn, Event: "request", Target: target, Proto: r.Proto, Method: r.Method,
-		URL: "https://" + strings.TrimSuffix(target, ":443") + r.URL.RequestURI()}
+	x, r := p.begin(r, target, "https://"+strings.TrimSuffix(target, ":443")+r.URL.RequestURI())
 	if r.Host == "" {
 		r.Host = target
 	}
@@ -215,28 +275,12 @@ func (p *Proxy) serveIntercepted(conn uint64, target, host, port string, rp *htt
 	}
 	if !sameHost(h, host) || pt != port {
 		err := fmt.Errorf("Host %s doesn't match the CONNECT target %s", r.Host, target)
-		rec.Status, rec.Error = http.StatusMisdirectedRequest, err.Error()
-		p.NetLog.write(rec)
+		x.status, x.rec.Error = http.StatusMisdirectedRequest, err.Error()
+		p.finish(x)
 		p.logf("deny %s: %v", target, err)
 		http.Error(w, "sbrt: "+err.Error(), http.StatusMisdirectedRequest)
 		return
 	}
-
-	x := &exchange{}
-	rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), exchangeKey{}, x)))
-	p.finish(rec, x)
-}
-
-func (p *Proxy) finish(rec netRecord, x *exchange) {
-	rec.Status, rec.Millis = x.status, time.Since(rec.Time).Milliseconds()
-	if x.err != nil {
-		rec.Error = x.err.Error()
-		var de *deniedError
-		if errors.As(x.err, &de) {
-			rec.Status = http.StatusForbidden
-		} else {
-			rec.Status = http.StatusBadGateway
-		}
-	}
-	p.NetLog.write(rec)
+	rp.ServeHTTP(w, r)
+	p.finish(x)
 }

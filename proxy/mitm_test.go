@@ -77,11 +77,21 @@ func newMITM(t *testing.T, h http.Handler) *mitmEnv {
 		Resolver: (&fakeDNS{records: map[string][]string{"example.com": {"127.0.0.1"}}}).resolve,
 		CA:       ca,
 		Roots:    roots,
-		NetLog:   &NetLog{Out: log},
+		NetLog:   &NetLog{Out: log, BodyLimit: DefaultBodyLimit},
 	}
 	trust := x509.NewCertPool()
 	trust.AddCert(ca.Cert)
 	return &mitmEnv{upstream: up, port: port, proxy: p, addr: startProxy(t, p), log: log, trustCA: trust}
+}
+
+func events(recs []netRecord, event string) []netRecord {
+	var out []netRecord
+	for _, r := range recs {
+		if r.Event == event {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 func (e *mitmEnv) url(path string) string { return "https://example.com:" + e.port + path }
@@ -151,15 +161,20 @@ func TestInterceptHTTP1AndHTTP2(t *testing.T) {
 			t.Errorf("client saw issuer %s", resp.TLS.PeerCertificates[0].Issuer)
 		}
 	}
-	recs := e.log.records(t)
-	if len(recs) != 2 {
-		t.Fatalf("records: %+v", recs)
+	all := e.log.records(t)
+	recs, conns := events(all, "request"), events(all, "connect")
+	if len(recs) != 2 || len(conns) != 2 {
+		t.Fatalf("records: %+v", all)
 	}
 	for i, proto := range []string{"HTTP/1.1", "HTTP/2.0"} {
 		r := recs[i]
-		if r.Event != "request" || r.Method != "POST" || r.Status != 200 || r.Proto != proto ||
-			r.URL != e.url("/v1/messages?x=1") || r.Target != "example.com:"+e.port || r.Conn == 0 {
+		if r.Method != "POST" || r.Status != 200 || r.Proto != proto ||
+			r.URL != e.url("/v1/messages?x=1") || r.Target != "example.com:"+e.port || r.Conn != conns[i].Conn {
 			t.Errorf("record %d: %+v", i, r)
+		}
+		c := conns[i]
+		if c.TLS != "TLS 1.3" || c.Addr != "127.0.0.1:"+e.port || c.ALPN != map[bool]string{false: "", true: "h2"}[i == 1] {
+			t.Errorf("connect %d: %+v", i, c)
 		}
 	}
 	if recs[0].Conn == recs[1].Conn {
@@ -318,7 +333,7 @@ func TestPlainHTTPLogged(t *testing.T) {
 	p := &Proxy{
 		Allow:    patterns(t, "app.test", "127.0.0.1"),
 		Resolver: (&fakeDNS{records: map[string][]string{"app.test": {"127.0.0.1"}}}).resolve,
-		NetLog:   &NetLog{Out: log},
+		NetLog:   &NetLog{Out: log, BodyLimit: DefaultBodyLimit},
 	}
 	pu, _ := url.Parse("http://" + startProxy(t, p))
 	c := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
@@ -329,9 +344,71 @@ func TestPlainHTTPLogged(t *testing.T) {
 		}
 		resp.Body.Close()
 	}
-	recs := log.records(t)
+	all := log.records(t)
+	recs, denies := events(all, "request"), events(all, "deny")
 	if len(recs) != 2 || recs[0].Status != 200 || recs[0].URL != "http://app.test:"+port+"/a" ||
 		recs[1].Status != http.StatusForbidden || !strings.Contains(recs[1].Error, "not in allow list") {
-		t.Errorf("records: %+v", recs)
+		t.Errorf("records: %+v", all)
+	}
+	if len(denies) != 1 || denies[0].Target != "other.test:80" || denies[0].Conn != recs[1].Conn {
+		t.Errorf("deny records: %+v", denies)
+	}
+}
+
+func TestInterceptLogsHeadersAndBodies(t *testing.T) {
+	big := strings.Repeat("x", DefaultBodyLimit+100)
+	e := newMITM(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		switch r.URL.Path {
+		case "/gzip":
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Write(gzipped(`{"ok":true}`))
+		case "/big":
+			io.WriteString(w, big)
+		}
+	}))
+	c := e.client(true)
+	req, _ := http.NewRequest("POST", e.url("/gzip?key=sekrit"), strings.NewReader(`{"prompt":"hi"}`))
+	req.Header.Set("X-Api-Key", "sk-ant-123")
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !bytes.Equal(raw, gzipped(`{"ok":true}`)) || resp.Header.Get("Content-Encoding") != "gzip" {
+		t.Errorf("the response should pass through still compressed: %q", raw)
+	}
+	resp, err = c.Get(e.url("/big"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, _ := io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if n != int64(len(big)) {
+		t.Errorf("client got %d bytes", n)
+	}
+
+	recs := events(e.log.records(t), "request")
+	if len(recs) != 2 {
+		t.Fatalf("records: %+v", recs)
+	}
+	r := recs[0]
+	if r.URL != e.url("/gzip?key=<redacted 6 bytes>") || r.ReqHeaders.Get("X-Api-Key") != "<redacted 10 bytes>" ||
+		r.ReqHeaders.Get("Content-Type") != "application/json" {
+		t.Errorf("request: %s %v", r.URL, r.ReqHeaders)
+	}
+	if r.ReqBody == nil || r.ReqBody.Text != `{"prompt":"hi"}` || r.ReqBody.Size != 15 {
+		t.Errorf("request body: %+v", r.ReqBody)
+	}
+	if r.RespHeaders.Get("Content-Encoding") != "gzip" || r.RespBody == nil || r.RespBody.Text != `{"ok":true}` {
+		t.Errorf("response: %v %+v", r.RespHeaders, r.RespBody)
+	}
+	r = recs[1]
+	if r.ReqBody != nil || r.RespBody == nil || r.RespBody.Size != int64(len(big)) || !r.RespBody.Truncated ||
+		len(r.RespBody.Text) != DefaultBodyLimit {
+		t.Errorf("big response: %+v", r.RespBody)
 	}
 }

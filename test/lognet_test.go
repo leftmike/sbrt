@@ -4,6 +4,7 @@ package test
 
 import (
 	"encoding/pem"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -34,6 +35,7 @@ func TestSandboxLogNet(t *testing.T) {
 curl -sS ` + url + `/env; echo
 curl -sS --cacert /etc/ssl/certs/ca-certificates.crt ` + url + `/system; echo
 curl -sSv ` + url + `/issuer 2>&1 | grep -i 'issuer:'
+curl -sS -H 'Authorization: Bearer topsecret' -d '{"prompt":"hi"}' '` + url + `/post?token=alsosecret'; echo
 ls /run/sbrt`
 	if _, err := exec.LookPath("node"); err == nil {
 		script += `
@@ -41,7 +43,12 @@ node -e "require('https').get('` + url + `/node', r => { r.resume(); console.log
 	}
 	logPath := filepath.Join(se.proj, "net.log")
 	out, code := se.sh(t, script, "-a", "127.0.0.1", "--log-net", logPath)
-	for _, want := range []string{"secure hello /env", "secure hello /system", "sbrt per-run CA", "ca.pem"} {
+	requests := 4
+	if strings.Contains(script, "node -e") {
+		requests++
+	}
+	summary := fmt.Sprintf("sbrt: %d requests to 1 host: 127.0.0.1:%s (%d)", requests, port, requests)
+	for _, want := range []string{"secure hello /env", "secure hello /system", "sbrt per-run CA", "ca.pem", summary} {
 		if !strings.Contains(out, want) {
 			t.Errorf("exit %d, missing %q in:\n%s", code, want, out)
 		}
@@ -56,6 +63,15 @@ node -e "require('https').get('` + url + `/node', r => { r.resume(); console.log
 	}
 	b, _ := os.ReadFile(logPath)
 	log := string(b)
+	if strings.Contains(log, "topsecret") || strings.Contains(log, "alsosecret") {
+		t.Errorf("a secret reached net.log:\n%s", log)
+	}
+	for _, want := range []string{`"Authorization":["\u003credacted 16 bytes\u003e"]`, `"text":"{\"prompt\":\"hi\"}"`,
+		`"text":"secure hello /post"`, `"event":"connect"`, `"tls":"TLS 1.3"`} {
+		if !strings.Contains(log, want) {
+			t.Errorf("missing %s in net.log:\n%s", want, log)
+		}
+	}
 	paths := []string{"/env", "/system", "/issuer"}
 	if strings.Contains(out, "node 200") {
 		paths = append(paths, "/node")

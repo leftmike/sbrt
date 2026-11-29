@@ -37,6 +37,7 @@ Run flags:
       --log-files FILE     log every path the command tries to use
       --log-procs FILE     log the processes the command forks, execs and signals
       --log-net FILE       decrypt and log the command's HTTP and HTTPS requests
+      --log-net-bodies N   log up to N bytes of each body (default 65536; 0 for none)
       --dry-run            print the resolved policy and bwrap command
   -v                       verbose
 `
@@ -170,10 +171,14 @@ func (a *app) cmdRun(args []string) (int, error) {
 	logFiles := set.String("log-files", "", "")
 	logProcs := set.String("log-procs", "", "")
 	logNet := set.String("log-net", "", "")
+	logNetBodies := set.Int("log-net-bodies", proxy.DefaultBodyLimit, "")
 	if err := set.Parse(args); err != nil {
 		return 0, err
 	}
 	command := set.Args()
+	if *logNetBodies < 0 {
+		return 0, errors.New("--log-net-bodies must be 0 or more")
+	}
 	if len(command) == 0 && !*dryRun {
 		set.Usage()
 		return 0, errors.New("no command given")
@@ -269,7 +274,7 @@ func (a *app) cmdRun(args []string) (int, error) {
 			if ro.Trust, err = writeTrust(dir, prx.CA, a.environ); err != nil {
 				return 0, err
 			}
-			prx.NetLog = &proxy.NetLog{Out: w}
+			prx.NetLog = &proxy.NetLog{Out: w, BodyLimit: *logNetBodies}
 		}
 		if *verbose {
 			prx.Log = a.stderr
@@ -312,6 +317,11 @@ func (a *app) cmdRun(args []string) (int, error) {
 		}
 	}
 	if prx != nil {
+		if prx.NetLog != nil {
+			for _, s := range prx.NetLog.Summary(5) {
+				fmt.Fprintln(a.stderr, s)
+			}
+		}
 		if s := proxy.Summary(prx.Blocked(), 5); s != "" {
 			fmt.Fprintln(a.stderr, s)
 		}

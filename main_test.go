@@ -605,3 +605,12 @@ func TestRunInspectWritesTrust(t *testing.T) {
 		t.Errorf("no allow entries: exit %d, trust %+v", code, fake.ro.Trust)
 	}
 }
+
+func TestLogNetBodiesFlag(t *testing.T) {
+	ta := newTestApp(t)
+	ta.sandbox = func() (sandbox.Sandbox, error) { return &fakeSandbox{}, nil }
+	if code := ta.main([]string{"-w", ".", "--log-net-bodies", "-1", "true"}); code != exitSetup ||
+		!strings.Contains(ta.errOut.String(), "--log-net-bodies") {
+		t.Errorf("exit %d: %s", code, ta.errOut)
+	}
+}

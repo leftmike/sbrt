@@ -173,6 +173,7 @@ func (p *Proxy) connect(ctx context.Context, hostport string) (net.Conn, error) 
 		p.blocked[net.JoinHostPort(host, portStr)]++
 		p.mu.Unlock()
 		p.logf("deny %s (%s)", hostport, d.Reason)
+		p.NetLog.write(netRecord{Time: time.Now(), Conn: connID(ctx), Event: "deny", Target: hostport, Error: d.Reason})
 		return nil, &deniedError{hostport, d.Reason}
 	}
 
@@ -258,11 +259,9 @@ func (p *Proxy) Serve(l net.Listener) error {
 			if r.URL.Port() == "" {
 				r.URL.Host = net.JoinHostPort(r.URL.Hostname(), "80")
 			}
-			rec := netRecord{Time: time.Now(), Conn: connID(r.Context()), Event: "request", Target: r.URL.Host,
-				Proto: r.Proto, Method: r.Method, URL: r.URL.String()}
-			x := &exchange{}
-			rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), exchangeKey{}, x)))
-			p.finish(rec, x)
+			x, r := p.begin(r, r.URL.Host, r.URL.String())
+			rp.ServeHTTP(w, r)
+			p.finish(x)
 		}),
 		ReadHeaderTimeout: 30 * time.Second,
 		ErrorLog:          nil,

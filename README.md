@@ -62,6 +62,7 @@ Flags add to the config for a single run:
     --log-files FILE     log every path the command tries to use
     --log-procs FILE     log the processes the command forks, execs and signals
     --log-net FILE       decrypt and log the command's HTTP and HTTPS requests
+    --log-net-bodies N   log up to N bytes of each body (default 65536; 0 for none)
     --dry-run            print the resolved policy and bwrap command
 -v                       verbose
 ```
