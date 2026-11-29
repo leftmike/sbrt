@@ -109,3 +109,17 @@ func TestQuote(t *testing.T) {
 		}
 	}
 }
+
+func TestBwrapArgsTrustNeedsInspect(t *testing.T) {
+	p := &policy.Policy{Cwd: "/"}
+	trust := TrustFiles{Cert: "/r/ca.pem", Bundle: "/r/ca-bundle.pem"}
+	for _, opts := range []Options{
+		{Self: "/opt/sbrt", ProxySocket: "/r/proxy.sock", Trust: trust},
+		{Self: "/opt/sbrt", Trust: trust},
+	} {
+		p.Inspect = opts.ProxySocket == ""
+		if _, err := BwrapArgs(p, opts); err == nil {
+			t.Errorf("%+v: expected an error", opts)
+		}
+	}
+}

@@ -1,0 +1,39 @@
+bwrap \
+    --unshare-all \
+    --unshare-user \
+    --disable-userns \
+    --die-with-parent \
+    --as-pid-1 \
+    --cap-drop ALL \
+    --clearenv \
+    --json-status-fd 3 \
+    --seccomp 4 \
+    --setenv HOME '…' \
+    --setenv TMPDIR '…' \
+    --setenv HTTP_PROXY '…' \
+    --setenv HTTPS_PROXY '…' \
+    --setenv http_proxy '…' \
+    --setenv https_proxy '…' \
+    --setenv NO_PROXY '…' \
+    --setenv no_proxy '…' \
+    --setenv NODE_USE_ENV_PROXY '…' \
+    --setenv SSL_CERT_FILE '…' \
+    --setenv CURL_CA_BUNDLE '…' \
+    --setenv GIT_SSL_CAINFO '…' \
+    --setenv REQUESTS_CA_BUNDLE '…' \
+    --setenv PIP_CERT '…' \
+    --setenv AWS_CA_BUNDLE '…' \
+    --setenv NODE_EXTRA_CA_CERTS '…' \
+    --proc /proc \
+    --dev /dev \
+    --tmpfs /tmp \
+    --ro-bind /usr /usr \
+    --ro-bind /etc/ssl /etc/ssl \
+    --bind /home/u /home/u \
+    --ro-bind /opt/sbrt /run/sbrt/sbrt \
+    --bind /home/u/.sbrt/run/7/proxy.sock /run/sbrt/proxy.sock \
+    --ro-bind /home/u/.sbrt/run/7/ca.pem /run/sbrt/ca.pem \
+    --ro-bind /home/u/.sbrt/run/7/ca-bundle.pem /run/sbrt/ca-bundle.pem \
+    --ro-bind /home/u/.sbrt/run/7/ca-bundle.pem /etc/ssl/certs/ca-certificates.crt \
+    --chdir /home/u \
+    -- /run/sbrt/sbrt __inner --proxy /run/sbrt/proxy.sock -- curl https://example.com

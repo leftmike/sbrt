@@ -49,6 +49,7 @@ type app struct {
 	goos    string
 	self    string
 	sandbox func() (sandbox.Sandbox, error)
+	inspect bool
 }
 
 func main() {
@@ -200,6 +201,7 @@ func (a *app) cmdRun(args []string) (int, error) {
 		Cwd:     a.cwd,
 		Environ: a.environ,
 		Command: command,
+		Inspect: a.inspect,
 	})
 	if err != nil {
 		return 0, err
@@ -235,6 +237,15 @@ func (a *app) cmdRun(args []string) (int, error) {
 			return 0, err
 		}
 		prx = &proxy.Proxy{Allow: p.Allow, Deny: p.Deny}
+		if p.Inspect {
+			ca, err := proxy.NewCA(p.Allow)
+			if err != nil {
+				return 0, err
+			}
+			if ro.Trust, err = writeTrust(dir, ca, a.environ); err != nil {
+				return 0, err
+			}
+		}
 		if *verbose {
 			prx.Log = a.stderr
 		}
@@ -375,6 +386,12 @@ func (a *app) printPolicy(cfg *config.Config, p *policy.Policy, verbose bool) er
 	opts := sandbox.Options{Self: a.self, StatusFD: 3, SeccompFD: 4}
 	if len(p.Allow) > 0 {
 		opts.ProxySocket = filepath.Join(config.Dir(a.home), "run", "<pid>", "proxy.sock")
+	}
+	if p.Inspect {
+		opts.Trust = sandbox.TrustFiles{
+			Cert:   filepath.Join(config.Dir(a.home), "run", "<pid>", "ca.pem"),
+			Bundle: filepath.Join(config.Dir(a.home), "run", "<pid>", "ca-bundle.pem"),
+		}
 	}
 	args, err := sandbox.BwrapArgs(p, opts)
 	if err != nil {

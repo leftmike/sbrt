@@ -12,8 +12,14 @@ type ProxyEndpoint struct {
 	Addr   string
 }
 
+type TrustFiles struct {
+	Cert   string
+	Bundle string
+}
+
 type RunOptions struct {
 	Proxy      ProxyEndpoint
+	Trust      TrustFiles
 	TraceFiles bool
 	TraceProcs bool
 	Trace      func(io.Reader)

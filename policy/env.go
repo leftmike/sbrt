@@ -33,6 +33,11 @@ func validEnvName(s string, allowEmpty bool) bool {
 }
 
 func ResolveEnv(entries []config.Entry, environ []string, home string) ([]string, []string, error) {
+	return resolveEnv(entries, environ, home, nil)
+}
+
+func resolveEnv(entries []config.Entry, environ []string, home string, extra map[string]bool) ([]string, []string, error) {
+	reserved := func(name string) bool { return reservedEnv[name] || extra[name] }
 	host := map[string]string{}
 	for _, kv := range environ {
 		if k, v, ok := strings.Cut(kv, "="); ok {
@@ -53,7 +58,7 @@ func ResolveEnv(entries []config.Entry, environ []string, home string) ([]string
 			if !validEnvName(name, false) {
 				return nil, nil, fmt.Errorf("%s: invalid env entry %q", e.Origin, v)
 			}
-			if reservedEnv[name] {
+			if reserved(name) {
 				return nil, nil, fmt.Errorf("%s: %s is set by sbrt and can't be listed in env", e.Origin, name)
 			}
 			set[name] = val
@@ -62,7 +67,7 @@ func ResolveEnv(entries []config.Entry, environ []string, home string) ([]string
 				return nil, nil, fmt.Errorf("%s: invalid env entry %q; * is only allowed at the end", e.Origin, v)
 			}
 			for k, hv := range host {
-				if strings.HasPrefix(k, prefix) && !reservedEnv[k] {
+				if strings.HasPrefix(k, prefix) && !reserved(k) {
 					vars[k] = hv
 				}
 			}
@@ -70,7 +75,7 @@ func ResolveEnv(entries []config.Entry, environ []string, home string) ([]string
 			if !validEnvName(v, false) {
 				return nil, nil, fmt.Errorf("%s: invalid env entry %q", e.Origin, v)
 			}
-			if reservedEnv[v] {
+			if reserved(v) {
 				return nil, nil, fmt.Errorf("%s: %s is set by sbrt and can't be listed in env", e.Origin, v)
 			}
 			if hv, ok := host[v]; ok {

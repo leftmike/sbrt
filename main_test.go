@@ -98,12 +98,24 @@ func TestNoCommand(t *testing.T) {
 
 type fakeSandbox struct {
 	policy *policy.Policy
+	ro     sandbox.RunOptions
+	trust  []string
 	code   int
 	err    error
 }
 
 func (f *fakeSandbox) Run(ctx context.Context, p *policy.Policy, ro sandbox.RunOptions) (int, error) {
 	f.policy = p
+	f.ro = ro
+	if ro.Trust.Bundle != "" {
+		for _, path := range []string{ro.Trust.Cert, ro.Trust.Bundle} {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return 0, err
+			}
+			f.trust = append(f.trust, string(b))
+		}
+	}
 	return f.code, f.err
 }
 
@@ -560,5 +572,34 @@ func TestEnvProxyVarsAreReserved(t *testing.T) {
 		if _, _, err := policy.ResolveEnv([]config.Entry{{Value: name, Origin: "test"}}, nil, "/h"); err == nil {
 			t.Errorf("sbrt sets %s for the proxy, so env must not be able to name it", name)
 		}
+	}
+}
+
+func TestRunInspectWritesTrust(t *testing.T) {
+	ta := newTestApp(t)
+	roots := filepath.Join(ta.proj, "roots.pem")
+	ta.write(t, roots, "HOST ROOTS")
+	ta.environ = append(ta.environ, "SSL_CERT_FILE="+roots)
+	ta.inspect = true
+	fake := &fakeSandbox{}
+	ta.sandbox = func() (sandbox.Sandbox, error) { return fake, nil }
+
+	if code := ta.main([]string{"-w", ".", "-a", "example.com:443", "true"}); code != 0 {
+		t.Fatalf("exit %d: %s", code, ta.errOut)
+	}
+	if !fake.policy.Inspect || len(fake.trust) != 2 {
+		t.Fatalf("inspect %v, trust files %d", fake.policy.Inspect, len(fake.trust))
+	}
+	cert, bundle := fake.trust[0], fake.trust[1]
+	if !strings.HasPrefix(cert, "-----BEGIN CERTIFICATE-----") || bundle != "HOST ROOTS\n"+cert {
+		t.Errorf("cert %q\nbundle %q", cert, bundle)
+	}
+	if _, err := os.Stat(fake.ro.Trust.Cert); !os.IsNotExist(err) {
+		t.Errorf("trust files outlive the run: %v", err)
+	}
+
+	fake.trust = nil
+	if code := ta.main([]string{"-w", ".", "true"}); code != 0 || fake.ro.Trust.Bundle != "" {
+		t.Errorf("no allow entries: exit %d, trust %+v", code, fake.ro.Trust)
 	}
 }

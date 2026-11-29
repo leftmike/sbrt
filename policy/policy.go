@@ -60,6 +60,8 @@ type Policy struct {
 	Deny         []HostPattern
 	Env          []string
 	EnvMissing   []string
+	Inspect      bool
+	TrustDests   []string
 	Home         string
 	Cwd          string
 	Command      []string
@@ -71,6 +73,7 @@ type Input struct {
 	Cwd     string
 	Environ []string
 	Command []string
+	Inspect bool
 }
 
 func Resolve(in Input) (*Policy, error) {
@@ -95,7 +98,13 @@ func Resolve(in Input) (*Policy, error) {
 	if p.Deny, err = parsePatterns(cfg.DenyNet); err != nil {
 		return nil, err
 	}
-	if p.Env, p.EnvMissing, err = ResolveEnv(cfg.Env, in.Environ, p.Home); err != nil {
+	p.Inspect = in.Inspect && len(p.Allow) > 0
+	var reserved map[string]bool
+	if p.Inspect {
+		reserved = inspectEnv()
+		p.TrustDests = p.trustDests()
+	}
+	if p.Env, p.EnvMissing, err = resolveEnv(cfg.Env, in.Environ, p.Home, reserved); err != nil {
 		return nil, err
 	}
 	return p, nil

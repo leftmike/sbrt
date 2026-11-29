@@ -2,6 +2,8 @@ package inner
 
 const (
 	ProxySocket = "/run/sbrt/proxy.sock"
+	CACert      = "/run/sbrt/ca.pem"
+	CABundle    = "/run/sbrt/ca-bundle.pem"
 	ProxyPort   = 3128
 	LogFD       = 7
 )

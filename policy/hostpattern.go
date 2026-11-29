@@ -203,3 +203,21 @@ func Allowed(allow, deny []HostPattern, host string, addr netip.Addr, port int) 
 	}
 	return false, nil
 }
+
+// NameConstraint returns the narrowest X.509 name constraint covering the
+// pattern: a DNS domain, an IP prefix, or neither when only "any host" will do.
+func (p HostPattern) NameConstraint() (string, netip.Prefix) {
+	switch {
+	case p.isPrefix:
+		return "", p.prefix
+	case p.isAddr:
+		return "", netip.PrefixFrom(p.addr, p.addr.BitLen())
+	case p.anyHost:
+		return "", netip.Prefix{}
+	}
+	i := len(p.labels)
+	for i > 0 && !strings.Contains(p.labels[i-1], "*") {
+		i--
+	}
+	return strings.Join(p.labels[i:], "."), netip.Prefix{}
+}

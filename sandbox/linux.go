@@ -98,7 +98,7 @@ func (b *bwrap) Run(ctx context.Context, p *policy.Policy, ro RunOptions) (int, 
 	}
 	jobControl := foreground(b.stdio[0])
 	args, err := BwrapArgs(p, Options{Self: b.self, StatusFD: 3, SeccompFD: 4, JobControl: jobControl,
-		TraceFiles: tracing && ro.TraceFiles, TraceProcs: tracing && ro.TraceProcs, ProxySocket: ro.Proxy.Socket})
+		TraceFiles: tracing && ro.TraceFiles, TraceProcs: tracing && ro.TraceProcs, ProxySocket: ro.Proxy.Socket, Trust: ro.Trust})
 	if err != nil {
 		return 0, err
 	}

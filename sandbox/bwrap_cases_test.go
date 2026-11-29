@@ -91,6 +91,7 @@ func checkBwrapInvariants(t *testing.T, p *policy.Policy, opts Options, args []s
 		t.Errorf("--chdir %q, want %q", chdir, p.Cwd)
 	}
 
+	trusted := map[string]bool{}
 	selfMounted, proxyMounted := false, false
 	for i, o := range ops {
 		d := o.dest()
@@ -103,6 +104,10 @@ func checkBwrapInvariants(t *testing.T, p *policy.Policy, opts Options, args []s
 		if o.name == "--bind" && d == "/run/sbrt/proxy.sock" {
 			proxyMounted = o.args[0] == opts.ProxySocket
 		}
+		if o.name == "--ro-bind" && opts.Trust.Bundle != "" &&
+			(o.args[0] == opts.Trust.Bundle || o.args[0] == opts.Trust.Cert) {
+			trusted[d] = true
+		}
 		for _, later := range ops[i+1:] {
 			if ld := later.dest(); ld != "" && ld != d && under(d, ld) {
 				t.Errorf("%s %v comes after %s %v and would cover it", later.name, later.args, o.name, o.args)
@@ -114,6 +119,22 @@ func checkBwrapInvariants(t *testing.T, p *policy.Policy, opts Options, args []s
 	}
 	if (opts.ProxySocket != "") != proxyMounted {
 		t.Errorf("proxy socket mount doesn't match the options")
+	}
+	wantTrust := map[string]bool{}
+	if opts.Trust.Bundle != "" {
+		wantTrust["/run/sbrt/ca.pem"] = true
+		wantTrust["/run/sbrt/ca-bundle.pem"] = true
+		for _, d := range p.TrustDests {
+			wantTrust[d] = true
+		}
+		for _, k := range []string{"SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"} {
+			if !envNames[k] {
+				t.Errorf("%s isn't set", k)
+			}
+		}
+	}
+	if fmt.Sprint(trusted) != fmt.Sprint(wantTrust) {
+		t.Errorf("trust binds %v, want %v", trusted, wantTrust)
 	}
 
 	remounted := map[string]bool{}
@@ -200,6 +221,23 @@ func TestBwrapCases(t *testing.T) {
 			},
 			opts: Options{Self: "/opt/sbrt", StatusFD: 3, SeccompFD: 4, JobControl: true, TraceFiles: true,
 				TraceProcs: true, ProxySocket: "/home/u/.sbrt/run/7/proxy.sock"},
+		},
+		{
+			name: "trust",
+			p: &policy.Policy{
+				Rules: []policy.Rule{
+					dir("/usr", "/usr", policy.Read),
+					dir("/etc/ssl", "/etc/ssl", policy.Read),
+					dir("/home/u", "/home/u", policy.Write),
+				},
+				Env:        baseEnv,
+				Inspect:    true,
+				TrustDests: []string{"/etc/ssl/certs/ca-certificates.crt"},
+				Cwd:        "/home/u",
+				Command:    []string{"curl", "https://example.com"},
+			},
+			opts: Options{Self: "/opt/sbrt", StatusFD: 3, SeccompFD: 4, ProxySocket: "/home/u/.sbrt/run/7/proxy.sock",
+				Trust: TrustFiles{Cert: "/home/u/.sbrt/run/7/ca.pem", Bundle: "/home/u/.sbrt/run/7/ca-bundle.pem"}},
 		},
 		{
 			name: "placeholder-with-grant",

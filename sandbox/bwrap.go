@@ -23,6 +23,18 @@ type Options struct {
 	TraceFiles  bool
 	TraceProcs  bool
 	ProxySocket string
+	Trust       TrustFiles
+}
+
+func TrustEnv() []string {
+	var env []string
+	for _, k := range policy.CABundleEnv {
+		env = append(env, k+"="+inner.CABundle)
+	}
+	for _, k := range policy.CACertEnv {
+		env = append(env, k+"="+inner.CACert)
+	}
+	return env
 }
 
 func ProxyEnv() []string {
@@ -60,9 +72,16 @@ func BwrapArgs(p *policy.Policy, opts Options) ([]string, error) {
 	if opts.SeccompFD > 0 {
 		args = append(args, "--seccomp", strconv.Itoa(opts.SeccompFD))
 	}
+	trust := opts.Trust.Bundle != ""
+	if trust && (!p.Inspect || opts.ProxySocket == "" || opts.Trust.Cert == "") {
+		return nil, fmt.Errorf("trust files need a proxy socket, a CA cert, and a policy resolved for inspection")
+	}
 	env := p.Env
 	if opts.ProxySocket != "" {
 		env = append(append([]string{}, env...), ProxyEnv()...)
+	}
+	if trust {
+		env = append(env, TrustEnv()...)
 	}
 	for _, kv := range env {
 		k, v, _ := strings.Cut(kv, "=")
@@ -105,6 +124,12 @@ func BwrapArgs(p *policy.Policy, opts Options) ([]string, error) {
 	args = append(args, "--ro-bind", opts.Self, InnerPath)
 	if opts.ProxySocket != "" {
 		args = append(args, "--bind", opts.ProxySocket, inner.ProxySocket)
+	}
+	if trust {
+		args = append(args, "--ro-bind", opts.Trust.Cert, inner.CACert, "--ro-bind", opts.Trust.Bundle, inner.CABundle)
+		for _, dest := range p.TrustDests {
+			args = append(args, "--ro-bind", opts.Trust.Bundle, dest)
+		}
 	}
 	for _, path := range remount {
 		args = append(args, "--remount-ro", path)
