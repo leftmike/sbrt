@@ -70,7 +70,7 @@ Flags add to the config for a single run:
 
 ## Tracing
 
-Every run is traced to `~/.sbrt/trace/<time>-<pid>.jsonl` (mode 0600, in a 0700 directory the sandbox can't see). `--trace-file FILE` writes it somewhere else, and `--no-trace` turns tracing off. Tracing isn't part of the config file, since it isn't a permission.
+Every run is traced to `~/.sbrt/trace/<time>-<pid>.jsonl` (mode 0600, in a 0700 directory the sandbox can't see), and `~/.sbrt/trace/latest` links to the newest one. `--trace-file FILE` writes it somewhere else, and `--no-trace` turns tracing off. Tracing isn't part of the config file, since it isn't a permission.
 
 The trace is one JSON object per line, each with `time` and `type`:
 

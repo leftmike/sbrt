@@ -269,6 +269,11 @@ func (a *app) cmdRun(args []string) (int, error) {
 		if err != nil {
 			return 0, err
 		}
+		if *traceFile == "" {
+			if err := linkLatest(tracePath); err != nil {
+				return 0, err
+			}
+		}
 		if *verbose {
 			fmt.Fprintf(a.stderr, "sbrt: trace in %s\n", tracePath)
 		}
@@ -353,6 +358,22 @@ func (a *app) cmdRun(args []string) (int, error) {
 		tracelog.WriteRun(trace, end)
 	}
 	return code, err
+}
+
+// linkLatest points latest, next to path, at path by renaming a new link over
+// it, so latest is never missing or broken.
+func linkLatest(path string) error {
+	dir := filepath.Dir(path)
+	tmp := filepath.Join(dir, fmt.Sprintf(".latest-%d", os.Getpid()))
+	os.Remove(tmp)
+	if err := os.Symlink(filepath.Base(path), tmp); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, "latest")); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func (a *app) clock() time.Time {

@@ -648,6 +648,9 @@ func TestTraceByDefault(t *testing.T) {
 	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("trace file: %v %v", fi, err)
 	}
+	if target, err := os.Readlink(filepath.Join(dir, "latest")); err != nil || target != filepath.Base(path) {
+		t.Errorf("latest -> %q, %v", target, err)
+	}
 	recs := traceRecords(t, path)
 	var types []string
 	for _, r := range recs {
@@ -666,7 +669,15 @@ func TestTraceByDefault(t *testing.T) {
 		t.Errorf("summaries without -v: %s", ta.errOut)
 	}
 
+	ta.now = func() time.Time { return time.Date(2026, 11, 30, 14, 26, 0, 0, time.Local) }
 	ta.main([]string{"-v", "-w", ".", "true"})
+	path = filepath.Join(dir, fmt.Sprintf("20261130-142600-%d.jsonl", os.Getpid()))
+	if target, err := os.Readlink(filepath.Join(dir, "latest")); err != nil || target != filepath.Base(path) {
+		t.Errorf("latest after a second run -> %q, %v", target, err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 3 {
+		t.Errorf("want two traces and latest: %v", entries)
+	}
 	for _, want := range []string{"ran 1 process", "1 path outside your grants: /etc/shadow", "sbrt: trace in " + path} {
 		if !strings.Contains(ta.errOut.String(), want) {
 			t.Errorf("-v: missing %q in %s", want, ta.errOut)
