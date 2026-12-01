@@ -117,8 +117,8 @@ func TestCaptureBody(t *testing.T) {
 
 func TestNetLogSummary(t *testing.T) {
 	l := &NetLog{Out: io.Discard}
-	if s := l.Summary(2); len(s) != 0 {
-		t.Errorf("empty: %q", s)
+	if s := l.Summary(2); len(s) != 0 || l.Failures(2) != "" {
+		t.Errorf("empty: %q %q", s, l.Failures(2))
 	}
 	for _, target := range []string{"a.com:443", "a.com:443", "b.com:443", "c.com:8443", "b.com:443", "a.com:443"} {
 		l.write(netRecord{Event: "request", Target: target})
@@ -130,10 +130,12 @@ func TestNetLogSummary(t *testing.T) {
 	want := []string{
 		"sbrt: 6 requests to 3 hosts: a.com (3), b.com (2), …",
 		"sbrt: 1 passthrough tunnel to 1 host: pin.com (1)",
-		"sbrt: TLS interception failed for 1 host: pin.com (remote error: tls: bad certificate); " +
-			"clients that pin certificates or ignore SSL_CERT_FILE need passthrough",
 	}
 	if fmt.Sprint(s) != fmt.Sprint(want) {
 		t.Errorf("got  %q\nwant %q", s, want)
+	}
+	if f := l.Failures(2); f != "sbrt: TLS interception failed for 1 host: pin.com (remote error: tls: bad certificate); "+
+		"clients that pin certificates or ignore SSL_CERT_FILE need passthrough" {
+		t.Errorf("failures: %q", f)
 	}
 }

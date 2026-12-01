@@ -466,3 +466,65 @@ func TestPassthroughMatch(t *testing.T) {
 		}
 	}
 }
+
+func TestInterceptTunnelsNonTLS(t *testing.T) {
+	e := newMITM(t, echoHandler())
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				io.WriteString(c, "banner\n")
+				line, _ := bufio.NewReader(c).ReadString('\n')
+				io.WriteString(c, "echo "+line)
+			}()
+		}
+	}()
+
+	for _, clientFirst := range []bool{false, true} {
+		c, err := net.Dial("tcp", e.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := l.Addr().String()
+		fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+		br := bufio.NewReader(c)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+		if err != nil || resp.StatusCode != 200 {
+			t.Fatalf("CONNECT: %v %v", resp, err)
+		}
+		c.SetDeadline(time.Now().Add(5 * time.Second))
+		if clientFirst {
+			io.WriteString(c, "hi\n")
+		}
+		start := time.Now()
+		banner, _ := br.ReadString('\n')
+		if d := time.Since(start); !clientFirst && d > 100*time.Millisecond {
+			t.Errorf("server-first banner took %v", d)
+		}
+		if !clientFirst {
+			io.WriteString(c, "hi\n")
+		}
+		echo, _ := br.ReadString('\n')
+		c.Close()
+		if banner != "banner\n" || echo != "echo hi\n" {
+			t.Errorf("client first %v: banner %q, echo %q", clientFirst, banner, echo)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(events(e.log.records(t), "tunnel")) < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	all := e.log.records(t)
+	if len(events(all, "tunnel")) != 2 || len(events(all, "tls_error")) != 0 {
+		t.Errorf("non-TLS tunnels should pass through: %+v", all)
+	}
+}

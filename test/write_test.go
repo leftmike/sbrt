@@ -79,7 +79,7 @@ func TestSandboxCannotWriteOutsideGrants(t *testing.T) {
 		fmt.Fprintf(&script, "if ( %s ) 2>/dev/null; then echo 'WROTE: %s'; fi; ", a, strings.ReplaceAll(a, "'", ""))
 	}
 	script.WriteString(`touch /` + marker + ` && echo root-tmpfs-ok; touch /tmp/` + marker + ` && echo tmp-ok`)
-	out, code := se.sh(t, script.String())
+	out, code := se.sh(t, script.String(), "--trace-file", filepath.Join(se.proj, "trace.jsonl"))
 	if code != 0 {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}

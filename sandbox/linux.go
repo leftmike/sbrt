@@ -93,8 +93,10 @@ func foreground(f *os.File) bool {
 
 func (b *bwrap) Run(ctx context.Context, p *policy.Policy, ro RunOptions) (int, error) {
 	tracing := ro.Trace != nil && (ro.TraceFiles || ro.TraceProcs)
-	if tracing && !kernelAtLeast(5, 5) {
-		return 0, errors.New("--log-files and --log-procs need Linux 5.5 or newer (seccomp user notification)")
+	if tracing {
+		if err := CheckTrace(); err != nil {
+			return 0, err
+		}
 	}
 	jobControl := foreground(b.stdio[0])
 	args, err := BwrapArgs(p, Options{Self: b.self, StatusFD: 3, SeccompFD: 4, JobControl: jobControl,
@@ -272,6 +274,13 @@ func (b *bwrap) relayJobControl(stopped, resume *os.File) {
 func (b *bwrap) reclaimTerminal() {
 	signal.Ignore(syscall.SIGTTOU)
 	unix.IoctlSetPointerInt(int(b.stdio[0].Fd()), unix.TIOCSPGRP, unix.Getpgrp())
+}
+
+func CheckTrace() error {
+	if !kernelAtLeast(5, 5) {
+		return errTraceUnsupported
+	}
+	return nil
 }
 
 func kernelAtLeast(major, minor int) bool {

@@ -4,6 +4,7 @@ package test
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -415,7 +416,7 @@ func TestSandboxLogFiles(t *testing.T) {
 	logPath := filepath.Join(se.proj, "files.log")
 	script := `PATH=/usr/bin:/bin; cat ~/notes; cat ~/.ssh/id_ed25519; cat ~/.sbrt/sbrt.hcl; cat /etc/shadow; ` +
 		`cd src && touch new && ls .. > /dev/null; echo "fds: $(ls /proc/self/fd | tr '\n' ' ')"; exit 7`
-	out, code := se.sh(t, script, "--log-files", logPath)
+	out, code := se.sh(t, script, "-v", "--trace-file", logPath)
 	if code != 7 {
 		t.Errorf("exit %d, want 7\n%s", code, out)
 	}
@@ -435,8 +436,7 @@ func TestSandboxLogFiles(t *testing.T) {
 	if fi.Mode().Perm() != 0o600 {
 		t.Errorf("log mode %v, want 0600", fi.Mode().Perm())
 	}
-	b, _ := os.ReadFile(logPath)
-	log := string(b)
+	log := traceText(t, logPath, "file")
 	for _, want := range []string{
 		" execve read /usr/bin/sh\n",
 		" openat read " + filepath.Join(se.home, "notes") + "\n",
@@ -474,7 +474,7 @@ func TestSandboxLogFilesIOUring(t *testing.T) {
 	nr := map[string]string{"amd64": "425", "arm64": "425"}[runtime.GOARCH]
 	script := `python3 -c 'import ctypes,errno; l=ctypes.CDLL(None,use_errno=True); ` +
 		`r=l.syscall(` + nr + `,1,ctypes.create_string_buffer(120)); print("io_uring", errno.errorcode[ctypes.get_errno()] if r<0 else "ok")'`
-	out, _ := se.sh(t, script, "--log-files", filepath.Join(se.proj, "f.log"))
+	out, _ := se.sh(t, script)
 	if !strings.Contains(out, "io_uring EPERM") {
 		t.Errorf("io_uring_setup must fail while logging:\n%s", out)
 	}
@@ -484,7 +484,7 @@ func TestSandboxLogProcs(t *testing.T) {
 	se := newSandboxEnv(t)
 	logPath := filepath.Join(se.proj, "procs.log")
 	script := `PATH=/usr/bin:/bin; ls > /dev/null; (exit 3); sleep 10 & kill $!; wait; exit 5`
-	out, code := se.sh(t, script, "--log-procs", logPath)
+	out, code := se.sh(t, script, "-v", "--trace-file", logPath)
 	if code != 5 {
 		t.Errorf("exit %d, want 5\n%s", code, out)
 	}
@@ -499,8 +499,8 @@ func TestSandboxLogProcs(t *testing.T) {
 		t.Errorf("log mode %v, want 0600", fi.Mode().Perm())
 	}
 
-	b, _ := os.ReadFile(logPath)
-	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	b := traceText(t, logPath, "proc")
+	lines := strings.Split(strings.TrimSpace(b), "\n")
 	var shPid string
 	for _, l := range lines {
 		f := strings.Fields(l)
@@ -511,7 +511,7 @@ func TestSandboxLogProcs(t *testing.T) {
 	if shPid == "" {
 		t.Fatalf("no exec of sh:\n%s", b)
 	}
-	log := string(b)
+	log := b
 	for _, want := range []string{
 		" " + shPid + " 1 exec /usr/bin/sh [\"sh\",\"-c\",\"" + script + "\"] cwd=" + se.proj + "\n",
 		" " + shPid + " exec /usr/bin/ls [\"ls\"] cwd=" + se.proj + "\n",
@@ -537,11 +537,11 @@ func TestSandboxLogProcsSkipsThreads(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err == nil {
 		script += `; python3 -c 'import threading; ts=[threading.Thread(target=lambda: None) for _ in range(4)]; [t.start() for t in ts]; [t.join() for t in ts]'`
 	}
-	if out, code := se.sh(t, script, "--log-procs", logPath); code != 0 {
+	if out, code := se.sh(t, script, "--trace-file", logPath); code != 0 {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
-	b, _ := os.ReadFile(logPath)
-	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+	b := traceText(t, logPath, "proc")
+	for _, l := range strings.Split(strings.TrimSpace(b), "\n") {
 		f := strings.Fields(l)
 		if len(f) > 3 && f[3] == "fork" {
 			for _, field := range f[4:] {
@@ -555,27 +555,97 @@ func TestSandboxLogProcsSkipsThreads(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(string(b), " exec /run/sbrt/sbrt [\"/run/sbrt/sbrt\",\"init\",\"-o\",\"-\"]") {
+	if !strings.Contains(b, " exec /run/sbrt/sbrt [\"/run/sbrt/sbrt\",\"init\",\"-o\",\"-\"]") {
 		t.Errorf("exec of the Go program missing:\n%s", b)
 	}
 }
 
-func TestSandboxLogBothToOneFile(t *testing.T) {
+func TestSandboxTraceDefault(t *testing.T) {
 	se := newSandboxEnv(t)
-	logPath := filepath.Join(se.proj, "both.log")
-	if out, code := se.sh(t, `cat ~/notes`, "--log-files", logPath, "--log-procs", logPath); code != 0 {
+	if out, code := se.sh(t, `cat ~/notes; exit 4`); code != 4 || out != "notes" {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
-	b, _ := os.ReadFile(logPath)
-	log := string(b)
-	for _, want := range []string{" openat read " + filepath.Join(se.home, "notes") + "\n", " exec /usr/bin/cat "} {
-		if !strings.Contains(log, want) {
-			t.Errorf("missing %q in:\n%s", want, log)
+	paths, _ := filepath.Glob(filepath.Join(se.home, ".sbrt", "trace", "*.jsonl"))
+	if len(paths) != 1 {
+		t.Fatalf("trace files: %v", paths)
+	}
+	if fi, err := os.Stat(paths[0]); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("trace mode: %v %v", fi, err)
+	}
+	if files := traceText(t, paths[0], "file"); !strings.Contains(files, " openat read "+filepath.Join(se.home, "notes")+"\n") {
+		t.Errorf("file records:\n%s", files)
+	}
+	if procs := traceText(t, paths[0], "proc"); !strings.Contains(procs, " exec /usr/bin/sh ") {
+		t.Errorf("proc records:\n%s", procs)
+	}
+	b, _ := os.ReadFile(paths[0])
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if !strings.Contains(lines[0], `"type":"run","event":"start"`) ||
+		!strings.Contains(lines[len(lines)-1], `"type":"run","event":"end","exit_code":4`) {
+		t.Errorf("run records: %s ... %s", lines[0], lines[len(lines)-1])
+	}
+
+	if out, code := se.sh(t, `cat ~/notes`, "--no-trace"); code != 0 {
+		t.Fatalf("--no-trace: exit %d\n%s", code, out)
+	}
+	if paths, _ := filepath.Glob(filepath.Join(se.home, ".sbrt", "trace", "*.jsonl")); len(paths) != 1 {
+		t.Errorf("--no-trace wrote a trace: %v", paths)
+	}
+}
+
+// traceText renders one type of trace record in the line format the old
+// --log-files and --log-procs logs used, so assertions can match text.
+func traceText(t *testing.T, path, typ string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		var r struct {
+			Type, Syscall, Class, Path, Event, Cwd, Status string
+			Pid, PPid, Flags                               uint64
+			Signal, Target                                 int
+			Argv                                           []string
+			Truncated                                      bool
+		}
+		if err := json.Unmarshal([]byte(l), &r); err != nil {
+			t.Fatalf("malformed trace line %q: %v", l, err)
+		}
+		if r.Type != typ {
+			continue
+		}
+		switch typ {
+		case "file":
+			fmt.Fprintf(&out, "T %d %s %s %s\n", r.Pid, r.Syscall, r.Class, r.Path)
+		case "proc":
+			var details string
+			switch r.Event {
+			case "exec":
+				var argv strings.Builder
+				enc := json.NewEncoder(&argv)
+				enc.SetEscapeHTML(false)
+				if r.Argv == nil {
+					r.Argv = []string{}
+				}
+				enc.Encode(r.Argv)
+				details = fmt.Sprintf("%s %s cwd=%s", r.Path, strings.TrimSpace(argv.String()), r.Cwd)
+				if r.Truncated {
+					details += " truncated"
+				}
+			case "fork":
+				details = r.Syscall
+				if r.Flags != 0 {
+					details += fmt.Sprintf(" flags=%#x", r.Flags)
+				}
+			case "signal":
+				details = fmt.Sprintf("%s sig=%d target=%d", r.Syscall, r.Signal, r.Target)
+			case "exit":
+				details = r.Status
+			}
+			fmt.Fprintf(&out, "T %d %d %s %s\n", r.Pid, r.PPid, r.Event, details)
 		}
 	}
-	for _, l := range strings.Split(strings.TrimSpace(log), "\n") {
-		if !strings.HasPrefix(l, "20") || strings.Count(l, "\n") > 0 {
-			t.Errorf("garbled line: %q", l)
-		}
-	}
+	return out.String()
 }

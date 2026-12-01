@@ -30,6 +30,7 @@ type NetLog struct {
 
 type netRecord struct {
 	Time        time.Time   `json:"time"`
+	Type        string      `json:"type"`
 	Conn        uint64      `json:"conn"`
 	Event       string      `json:"event"`
 	Target      string      `json:"target"`
@@ -62,6 +63,7 @@ func (l *NetLog) write(r netRecord) {
 	if l == nil || l.Out == nil {
 		return
 	}
+	r.Type = "net"
 	b, err := json.Marshal(r)
 	if err != nil {
 		return
@@ -100,6 +102,12 @@ func (l *NetLog) Summary(limit int) []string {
 		lines = append(lines, fmt.Sprintf("sbrt: %d passthrough %s to %d %s: %s", total, plural(total, "tunnel"),
 			hosts, plural(hosts, "host"), list))
 	}
+	return lines
+}
+
+func (l *NetLog) Failures(limit int) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if len(l.failures) > 0 {
 		hosts := make([]string, 0, len(l.failures))
 		for h := range l.failures {
@@ -114,10 +122,10 @@ func (l *NetLog) Summary(limit int) []string {
 			}
 			parts = append(parts, fmt.Sprintf("%s (%s)", h, l.failures[h]))
 		}
-		lines = append(lines, fmt.Sprintf("sbrt: TLS interception failed for %d %s: %s; clients that pin certificates"+
-			" or ignore SSL_CERT_FILE need passthrough", len(hosts), plural(len(hosts), "host"), strings.Join(parts, ", ")))
+		return fmt.Sprintf("sbrt: TLS interception failed for %d %s: %s; clients that pin certificates"+
+			" or ignore SSL_CERT_FILE need passthrough", len(hosts), plural(len(hosts), "host"), strings.Join(parts, ", "))
 	}
-	return lines
+	return ""
 }
 
 func counted(counts map[string]int, limit int) (int, int, string) {

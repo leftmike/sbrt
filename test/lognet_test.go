@@ -36,13 +36,13 @@ curl -sS ` + url + `/env; echo
 curl -sS --cacert /etc/ssl/certs/ca-certificates.crt ` + url + `/system; echo
 curl -sSv ` + url + `/issuer 2>&1 | grep -i 'issuer:'
 curl -sS -H 'Authorization: Bearer topsecret' -d '{"prompt":"hi"}' '` + url + `/post?token=alsosecret'; echo
-ls /run/sbrt`
+echo "run: $(ls /run/sbrt | tr '\n' ' ')"`
 	if _, err := exec.LookPath("node"); err == nil {
 		script += `
 node -e "require('https').get('` + url + `/node', r => { r.resume(); console.log('node', r.statusCode) }).on('error', e => console.log('node error', e.message))"`
 	}
 	logPath := filepath.Join(se.proj, "net.log")
-	out, code := se.sh(t, script, "-a", "127.0.0.1", "--log-net", logPath)
+	out, code := se.sh(t, script, "-a", "127.0.0.1", "-v", "--trace-file", logPath)
 	requests := 4
 	if strings.Contains(script, "node -e") {
 		requests++
@@ -53,7 +53,7 @@ node -e "require('https').get('` + url + `/node', r => { r.resume(); console.log
 			t.Errorf("exit %d, missing %q in:\n%s", code, want, out)
 		}
 	}
-	if strings.Contains(out, "key") {
+	if strings.Contains(lastLine(out, "run: "), "key") {
 		t.Errorf("something key-like in /run/sbrt:\n%s", out)
 	}
 
@@ -62,7 +62,13 @@ node -e "require('https').get('` + url + `/node', r => { r.resume(); console.log
 		t.Fatalf("net.log: %v %v", fi, err)
 	}
 	b, _ := os.ReadFile(logPath)
-	log := string(b)
+	var netLines []string
+	for _, l := range strings.Split(string(b), "\n") {
+		if strings.Contains(l, `"type":"net"`) {
+			netLines = append(netLines, l)
+		}
+	}
+	log := strings.Join(netLines, "\n")
 	if strings.Contains(log, "topsecret") || strings.Contains(log, "alsosecret") {
 		t.Errorf("a secret reached net.log:\n%s", log)
 	}
@@ -101,7 +107,7 @@ func TestSandboxLogNetPassthrough(t *testing.T) {
 
 	logPath := filepath.Join(se.proj, "net.log")
 	out, code := se.sh(t, "export NO_PROXY= no_proxy=\ncurl -sSv https://127.0.0.1:"+port+"/ 2>&1 | grep -iE 'issuer:|direct hello'",
-		"-a", "127.0.0.1", "--passthrough-net", "127.0.0.1:"+port, "--log-net", logPath)
+		"-a", "127.0.0.1", "--passthrough-net", "127.0.0.1:"+port, "-v", "--trace-file", logPath)
 	if !strings.Contains(out, "direct hello") || strings.Contains(out, "sbrt per-run CA") ||
 		!strings.Contains(out, "sbrt: 1 passthrough tunnel to 1 host: 127.0.0.1:"+port) {
 		t.Errorf("exit %d:\n%s", code, out)

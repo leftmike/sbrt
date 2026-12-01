@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"io"
 
 	"github.com/leftmike/sbrt/policy"
@@ -28,3 +29,6 @@ type RunOptions struct {
 type Sandbox interface {
 	Run(ctx context.Context, p *policy.Policy, opts RunOptions) (int, error)
 }
+
+var errTraceUnsupported = errors.New("tracing needs Linux 5.5 or newer (seccomp user notification); " +
+	"use --no-trace to run without it")

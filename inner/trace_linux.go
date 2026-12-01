@@ -56,7 +56,7 @@ func TraceMain(args []string) int {
 	listener, _, errno := unix.Syscall(unix.SYS_SECCOMP, unix.SECCOMP_SET_MODE_FILTER,
 		unix.SECCOMP_FILTER_FLAG_NEW_LISTENER, uintptr(unsafe.Pointer(&fprog)))
 	if errno != 0 {
-		fmt.Fprintf(os.Stderr, "sbrt: logging needs seccomp user notification (Linux 5.5 or newer): %v\n", errno)
+		fmt.Fprintf(os.Stderr, "sbrt: tracing needs seccomp user notification (Linux 5.5 or newer): %v\n", errno)
 		return 125
 	}
 	if err := unix.Sendmsg(traceSockFD, []byte{0}, unix.UnixRights(int(listener)), nil, 0); err != nil {

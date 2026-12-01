@@ -136,7 +136,7 @@ func TestSandboxLogFilesSyscalls(t *testing.T) {
 	nrJSON, _ := json.Marshal(nr)
 	se.write(t, filepath.Join(se.proj, "probe.py"), logFilesProbe)
 	logPath := filepath.Join(se.home, "files.log")
-	out, err := se.sbrt("--log-files", logPath, "--", "/usr/bin/python3", "-I", "probe.py", string(nrJSON))
+	out, err := se.sbrt("-v", "--trace-file", logPath, "--", "/usr/bin/python3", "-I", "probe.py", string(nrJSON))
 	if err != nil || !strings.Contains(out, "probe done") {
 		t.Fatalf("exit %d:\n%s", exitCode(err), out)
 	}
@@ -221,7 +221,12 @@ func TestSandboxLogFilesSyscalls(t *testing.T) {
 		}
 	}
 	sort.Strings(flagged)
-	summary := lastLine(out, "sbrt: ")
+	var summary string
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, "sbrt: ") && strings.Contains(l, "outside your grants") {
+			summary = l
+		}
+	}
 	for _, p := range []string{"~/.ssh/id_ed25519", "/etc/shadow", "/opt/nothing/here"} {
 		if !strings.Contains(summary, p) {
 			t.Errorf("summary missing %s: %q", p, summary)
@@ -238,13 +243,8 @@ func TestSandboxLogFilesSyscalls(t *testing.T) {
 
 func readFileLog(t *testing.T, path string) [][3]string {
 	t.Helper()
-	f, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
 	var recs [][3]string
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(strings.NewReader(traceText(t, path, "file")))
 	for sc.Scan() {
 		fields := strings.SplitN(sc.Text(), " ", 5)
 		if len(fields) != 5 {
@@ -258,7 +258,7 @@ func readFileLog(t *testing.T, path string) [][3]string {
 
 func TestSandboxLogFilesSignals(t *testing.T) {
 	se := newSandboxEnv(t)
-	flags := []string{"--log-files", filepath.Join(se.home, "f.log")}
+	flags := []string{"--trace-file", filepath.Join(se.home, "f.log")}
 	for script, want := range map[string]int{
 		"exit 7":        7,
 		"kill -SEGV $$": 128 + int(syscall.SIGSEGV),

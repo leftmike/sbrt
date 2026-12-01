@@ -23,45 +23,55 @@ func records(t *testing.T, recs ...inner.Record) string {
 	return b.String()
 }
 
+func decodeLines(t *testing.T, out string, n int) []map[string]any {
+	t.Helper()
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if len(lines) != n {
+		t.Fatalf("each record must be exactly one line, got %d:\n%s", len(lines), out)
+	}
+	var recs []map[string]any
+	for _, l := range lines {
+		var r map[string]any
+		if err := json.Unmarshal([]byte(l), &r); err != nil {
+			t.Fatalf("%q: %v", l, err)
+		}
+		recs = append(recs, r)
+	}
+	return recs
+}
+
 func TestFileLogCannotBeForged(t *testing.T) {
-	forged := "/home/u/proj/x\n2026-01-02T03:04:05.006 1 openat read /harmless"
+	forged := "/home/u/proj/x\n{\"type\":\"file\",\"class\":\"read\",\"path\":\"/harmless\"}"
 	var out strings.Builder
 	fl := &FileLog{Policy: &policy.Policy{Rules: []policy.Rule{{Path: "/home/u/proj", Access: policy.Write}}}, Out: &out}
 	Consume(strings.NewReader(records(t,
 		inner.Record{Kind: inner.KindFile, Pid: 7, Syscall: "openat", Path: forged},
-		inner.Record{Kind: inner.KindFile, Pid: 7, Syscall: "openat", Path: `"/quoted"`},
-		inner.Record{Kind: inner.KindFile, Pid: 7, Syscall: "openat", Path: "/home/u/proj/with space"},
+		inner.Record{Kind: inner.KindFile, Pid: 7, Syscall: "openat", Path: "/home/u/proj/<a&b>"},
 	)), fl, nil, fixed)
 
-	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
-	if len(lines) != 3 {
-		t.Fatalf("each record must be exactly one line, got %d:\n%s", len(lines), out.String())
+	recs := decodeLines(t, out.String(), 2)
+	if recs[0]["path"] != forged || recs[0]["class"] != "write" {
+		t.Errorf("forged path: %v", recs[0])
 	}
-	if !strings.HasSuffix(lines[0], ` write "/home/u/proj/x\n2026-01-02T03:04:05.006 1 openat read /harmless"`) {
-		t.Errorf("a path with control characters should be quoted: %q", lines[0])
-	}
-	if !strings.HasSuffix(lines[1], ` outside "\"/quoted\""`) {
-		t.Errorf("a path starting with a quote should be quoted: %q", lines[1])
-	}
-	if !strings.HasSuffix(lines[2], " write /home/u/proj/with space") {
-		t.Errorf("ordinary paths, spaces included, stay as they are: %q", lines[2])
+	if !strings.Contains(out.String(), `"/home/u/proj/<a&b>"`) {
+		t.Errorf("paths should not be HTML-escaped: %s", out.String())
 	}
 }
 
 func TestProcLogCannotBeForged(t *testing.T) {
 	var out strings.Builder
 	pl := &ProcLog{Out: &out}
+	path := "/tmp/evil\r\n{\"type\":\"proc\"}"
 	Consume(strings.NewReader(records(t, inner.Record{
 		Kind: inner.KindProc, Pid: 3, PPid: 1, Syscall: "execve", Event: "exec",
-		Path: "/tmp/evil\r\n1 1 exec /usr/bin/true", Argv: []string{"a\nb"}, Cwd: "/w\nx",
+		Path: path, Argv: []string{"a\nb"}, Cwd: "/w\nx",
 	})), nil, pl, fixed)
-	got := strings.TrimSuffix(out.String(), "\n")
-	if strings.Contains(got, "\n") || strings.Contains(got, "\r") {
-		t.Fatalf("one record produced more than one line: %q", got)
+	if strings.Contains(strings.TrimSuffix(out.String(), "\n"), "\r") {
+		t.Fatalf("raw carriage return in log: %q", out.String())
 	}
-	want := `3 1 exec "/tmp/evil\r\n1 1 exec /usr/bin/true" ["a\nb"] cwd="/w\nx"`
-	if !strings.HasSuffix(got, want) {
-		t.Errorf("got  %q\nwant suffix %q", got, want)
+	r := decodeLines(t, out.String(), 1)[0]
+	if r["path"] != path || r["cwd"] != "/w\nx" {
+		t.Errorf("record: %v", r)
 	}
 }
 

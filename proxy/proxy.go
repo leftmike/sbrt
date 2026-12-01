@@ -361,18 +361,47 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host, port, _ := net.SplitHostPort(r.Host)
-	if p.CA != nil && !p.passthrough(host, port) {
-		var c net.Conn = client
+	upR := bufio.NewReader(upstream)
+	if p.CA != nil && !p.passthrough(host, port) && startsTLS(client, buf.Reader, upstream, upR) {
+		var c, u net.Conn = client, upstream
 		if buf.Reader.Buffered() > 0 {
 			c = &bufConn{Conn: client, r: buf.Reader}
 		}
-		p.intercept(connID(r.Context()), c, upstream, host, port)
+		if upR.Buffered() > 0 {
+			u = &bufConn{Conn: upstream, r: upR}
+		}
+		p.intercept(connID(r.Context()), c, u, host, port)
 		return
 	}
 	start := time.Now()
-	sent, received := splice(client, buf.Reader, upstream)
+	sent, received := splice(client, buf.Reader, upstream, upR)
 	p.NetLog.write(netRecord{Time: start, Conn: connID(r.Context()), Event: "tunnel", Target: r.Host,
 		Addr: upstream.RemoteAddr().String(), Sent: sent, Received: received, Millis: time.Since(start).Milliseconds()})
+}
+
+// startsTLS waits for either side to send and reports whether the client spoke
+// first with a TLS handshake record. A TLS server never speaks first, so data
+// from upstream first means a server-speaks-first protocol. Bytes peeked by
+// the side that loses the race stay in its reader.
+func startsTLS(client net.Conn, clientR *bufio.Reader, upstream net.Conn, upstreamR *bufio.Reader) bool {
+	type peek struct {
+		client bool
+		b      []byte
+		err    error
+	}
+	ch := make(chan peek, 2)
+	go func() { b, err := clientR.Peek(1); ch <- peek{true, b, err} }()
+	go func() { b, err := upstreamR.Peek(1); ch <- peek{false, b, err} }()
+	first := <-ch
+	if first.client {
+		upstream.SetReadDeadline(time.Now())
+	} else {
+		client.SetReadDeadline(time.Now())
+	}
+	<-ch
+	client.SetReadDeadline(time.Time{})
+	upstream.SetReadDeadline(time.Time{})
+	return first.client && first.err == nil && first.b[0] == 0x16
 }
 
 func (p *Proxy) passthrough(host, port string) bool {
@@ -390,15 +419,15 @@ func (p *Proxy) passthrough(host, port string) bool {
 	return false
 }
 
-func splice(client net.Conn, buffered *bufio.Reader, upstream net.Conn) (sent, received int64) {
+func splice(client net.Conn, clientR io.Reader, upstream net.Conn, upstreamR io.Reader) (sent, received int64) {
 	done := make(chan struct{}, 2)
 	go func() {
-		sent, _ = io.Copy(upstream, buffered)
+		sent, _ = io.Copy(upstream, clientR)
 		closeWrite(upstream)
 		done <- struct{}{}
 	}()
 	go func() {
-		received, _ = io.Copy(client, upstream)
+		received, _ = io.Copy(client, upstreamR)
 		closeWrite(client)
 		done <- struct{}{}
 	}()

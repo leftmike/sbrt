@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
+	"time"
 
 	"github.com/leftmike/sbrt/config"
 	"github.com/leftmike/sbrt/inner"
@@ -34,25 +36,25 @@ Run flags:
   -a, --allow-net PATTERN  allow network access to HOST[:PORT]
   -x, --deny-net PATTERN   deny network access to HOST[:PORT]
       --passthrough-net PATTERN
-                           with --log-net, tunnel HOST[:PORT] without decrypting it
+                           tunnel HOST[:PORT] without decrypting it
   -c, --config FILE        use this config file instead of ~/.sbrt/sbrt.hcl
-      --log-files FILE     log every path the command tries to use
-      --log-procs FILE     log the processes the command forks, execs and signals
-      --log-net FILE       decrypt and log the command's HTTP and HTTPS requests
-      --log-net-bodies N   log up to N bytes of each body (default 65536; 0 for none)
+      --trace-file FILE    write the trace to FILE instead of ~/.sbrt/trace
+      --no-trace           don't trace files, processes or network requests
       --dry-run            print the resolved policy and bwrap command
   -v                       verbose
 `
 
 type app struct {
-	home    string
-	cwd     string
-	environ []string
-	stdout  io.Writer
-	stderr  io.Writer
-	goos    string
-	self    string
-	sandbox func() (sandbox.Sandbox, error)
+	home       string
+	cwd        string
+	environ    []string
+	stdout     io.Writer
+	stderr     io.Writer
+	goos       string
+	self       string
+	sandbox    func() (sandbox.Sandbox, error)
+	checkTrace func() error
+	now        func() time.Time
 }
 
 func main() {
@@ -73,13 +75,14 @@ func main() {
 		os.Exit(exitSetup)
 	}
 	a := &app{
-		home:    home,
-		cwd:     cwd,
-		environ: os.Environ(),
-		stdout:  os.Stdout,
-		stderr:  os.Stderr,
-		goos:    runtime.GOOS,
-		sandbox: func() (sandbox.Sandbox, error) { return sandbox.New(os.Stdin, os.Stdout, os.Stderr) },
+		home:       home,
+		cwd:        cwd,
+		environ:    os.Environ(),
+		stdout:     os.Stdout,
+		stderr:     os.Stderr,
+		goos:       runtime.GOOS,
+		sandbox:    func() (sandbox.Sandbox, error) { return sandbox.New(os.Stdin, os.Stdout, os.Stderr) },
+		checkTrace: sandbox.CheckTrace,
 	}
 	if self, err := os.Executable(); err == nil {
 		a.self = self
@@ -173,17 +176,16 @@ func (a *app) cmdRun(args []string) (int, error) {
 	set.Var(&configPath, "config", "")
 	dryRun := set.Bool("dry-run", false, "")
 	verbose := set.Bool("v", false, "")
-	logFiles := set.String("log-files", "", "")
-	logProcs := set.String("log-procs", "", "")
-	logNet := set.String("log-net", "", "")
-	logNetBodies := set.Int("log-net-bodies", proxy.DefaultBodyLimit, "")
+	traceFile := set.String("trace-file", "", "")
+	noTrace := set.Bool("no-trace", false, "")
 	if err := set.Parse(args); err != nil {
 		return 0, err
 	}
 	command := set.Args()
-	if *logNetBodies < 0 {
-		return 0, errors.New("--log-net-bodies must be 0 or more")
+	if *noTrace && *traceFile != "" {
+		return 0, errors.New("--trace-file and --no-trace can't be used together")
 	}
+	tracing := !*noTrace
 	if len(command) == 0 && !*dryRun {
 		set.Usage()
 		return 0, errors.New("no command given")
@@ -212,14 +214,22 @@ func (a *app) cmdRun(args []string) (int, error) {
 		Cwd:     a.cwd,
 		Environ: a.environ,
 		Command: command,
-		Inspect: *logNet != "",
+		Inspect: tracing,
 	})
 	if err != nil {
 		return 0, err
 	}
 
+	tracePath := ""
+	if tracing {
+		if *traceFile != "" {
+			tracePath = a.abs(*traceFile)
+		} else {
+			tracePath = filepath.Join(config.Dir(a.home), "trace", "<time>-<pid>.jsonl")
+		}
+	}
 	if *dryRun {
-		return 0, a.printPolicy(cfg, p, *verbose, *logNet, *logNetBodies)
+		return 0, a.printPolicy(cfg, p, *verbose, tracePath)
 	}
 	if *verbose {
 		for _, s := range p.Skipped {
@@ -233,26 +243,36 @@ func (a *app) cmdRun(args []string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-
-	opened := map[string]io.Writer{}
-	openLog := func(name string) (io.Writer, error) {
-		path := a.abs(name)
-		if w, ok := opened[path]; ok {
-			return w, nil
+	if tracing && a.checkTrace != nil {
+		if err := a.checkTrace(); err != nil {
+			return 0, err
 		}
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-		if err != nil {
-			return nil, err
-		}
-		w := &tracelog.LockedWriter{W: f}
-		opened[path] = w
-		return w, nil
 	}
-	defer func() {
-		for _, w := range opened {
-			w.(*tracelog.LockedWriter).W.(*os.File).Close()
+
+	var trace io.Writer
+	if tracing {
+		if *traceFile == "" {
+			dir := filepath.Join(config.Dir(a.home), "trace")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return 0, err
+			}
+			tracePath = filepath.Join(dir, fmt.Sprintf("%s-%d.jsonl", a.clock().Format("20060102-150405"), os.Getpid()))
 		}
-	}()
+		f, err := os.OpenFile(tracePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		if err != nil {
+			return 0, err
+		}
+		defer f.Close()
+		trace = &tracelog.LockedWriter{W: f}
+		err = tracelog.WriteRun(trace, tracelog.RunRecord{Time: a.clock(), Event: "start",
+			Argv: append([]string{"sbrt"}, args...), Cwd: a.cwd, Config: cfg.File, Version: version()})
+		if err != nil {
+			return 0, err
+		}
+		if *verbose {
+			fmt.Fprintf(a.stderr, "sbrt: trace in %s\n", tracePath)
+		}
+	}
 
 	var ro sandbox.RunOptions
 	var prx *proxy.Proxy
@@ -269,17 +289,13 @@ func (a *app) cmdRun(args []string) (int, error) {
 		}
 		prx = &proxy.Proxy{Allow: p.Allow, Deny: p.Deny}
 		if p.Inspect {
-			w, err := openLog(*logNet)
-			if err != nil {
-				return 0, err
-			}
 			if prx.CA, err = proxy.NewCA(p.Allow); err != nil {
 				return 0, err
 			}
 			if ro.Trust, err = writeTrust(dir, prx.CA, a.environ); err != nil {
 				return 0, err
 			}
-			prx.NetLog = &proxy.NetLog{Out: w, BodyLimit: *logNetBodies}
+			prx.NetLog = &proxy.NetLog{Out: trace, BodyLimit: proxy.DefaultBodyLimit}
 			prx.Passthrough = p.Passthrough
 		}
 		if *verbose {
@@ -291,48 +307,66 @@ func (a *app) cmdRun(args []string) (int, error) {
 
 	var fl *tracelog.FileLog
 	var pl *tracelog.ProcLog
-	if *logFiles != "" {
-		w, err := openLog(*logFiles)
-		if err != nil {
-			return 0, err
-		}
-		fl = &tracelog.FileLog{Policy: p, Out: w}
-		ro.TraceFiles = true
-	}
-	if *logProcs != "" {
-		w, err := openLog(*logProcs)
-		if err != nil {
-			return 0, err
-		}
-		pl = &tracelog.ProcLog{Out: w}
-		ro.TraceProcs = true
-	}
-	if fl != nil || pl != nil {
+	if tracing {
+		fl = &tracelog.FileLog{Policy: p, Out: trace}
+		pl = &tracelog.ProcLog{Out: trace}
+		ro.TraceFiles, ro.TraceProcs = true, true
 		ro.Trace = func(r io.Reader) { tracelog.Consume(r, fl, pl, nil) }
 	}
 
 	code, err := sb.Run(context.Background(), p, ro)
-	if fl != nil {
-		if s := tracelog.FilesSummary(fl.Missed(), a.home, 5); s != "" {
-			fmt.Fprintln(a.stderr, s)
-		}
-	}
-	if pl != nil {
-		if s := pl.Summary(5); s != "" {
-			fmt.Fprintln(a.stderr, s)
-		}
-	}
 	if prx != nil {
-		if prx.NetLog != nil {
-			for _, s := range prx.NetLog.Summary(5) {
+		prx.Close()
+	}
+	if tracing {
+		if *verbose {
+			if s := pl.Summary(5); s != "" {
+				fmt.Fprintln(a.stderr, s)
+			}
+			if prx != nil && prx.NetLog != nil {
+				for _, s := range prx.NetLog.Summary(5) {
+					fmt.Fprintln(a.stderr, s)
+				}
+			}
+			if s := tracelog.FilesSummary(fl.Missed(), a.home, 5); s != "" {
 				fmt.Fprintln(a.stderr, s)
 			}
 		}
+		if prx != nil && prx.NetLog != nil {
+			if s := prx.NetLog.Failures(5); s != "" {
+				fmt.Fprintln(a.stderr, s)
+			}
+		}
+	}
+	if prx != nil {
 		if s := proxy.Summary(prx.Blocked(), 5); s != "" {
 			fmt.Fprintln(a.stderr, s)
 		}
 	}
+	if tracing {
+		end := tracelog.RunRecord{Time: a.clock(), Event: "end"}
+		if err != nil {
+			end.Error = err.Error()
+		} else {
+			end.ExitCode = &code
+		}
+		tracelog.WriteRun(trace, end)
+	}
 	return code, err
+}
+
+func (a *app) clock() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
+}
+
+func version() string {
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		return bi.Main.Version
+	}
+	return ""
 }
 
 func (a *app) loadConfig(explicit string) (*config.Config, error) {
@@ -346,7 +380,7 @@ func (a *app) loadConfig(explicit string) (*config.Config, error) {
 	return nil, nil
 }
 
-func (a *app) printPolicy(cfg *config.Config, p *policy.Policy, verbose bool, logNet string, bodies int) error {
+func (a *app) printPolicy(cfg *config.Config, p *policy.Policy, verbose bool, tracePath string) error {
 	w := a.stdout
 	file := cfg.File
 	if file == "" {
@@ -407,12 +441,15 @@ func (a *app) printPolicy(cfg *config.Config, p *policy.Policy, verbose bool, lo
 		fmt.Fprintf(w, "  passthrough %s\n", hp)
 	}
 
-	if logNet != "" {
-		fmt.Fprintln(w, "\ntls inspection:")
+	if tracePath == "" {
+		fmt.Fprintln(w, "\ntrace: off")
+	} else {
+		fmt.Fprintln(w, "\ntrace:")
+		fmt.Fprintf(w, "  file   %s\n", tracePath)
 		if !p.Inspect {
-			fmt.Fprintln(w, "  (off: no network access is allowed)")
+			fmt.Fprintln(w, "  tls    (off: no network access is allowed)")
 		} else {
-			fmt.Fprintf(w, "  log    %s (bodies up to %d bytes)\n", a.abs(logNet), bodies)
+			fmt.Fprintf(w, "  bodies up to %d bytes\n", proxy.DefaultBodyLimit)
 			fmt.Fprintf(w, "  ca     %s, bundle %s\n", inner.CACert, inner.CABundle)
 			for _, d := range p.TrustDests {
 				fmt.Fprintf(w, "  bundle over %s\n", d)

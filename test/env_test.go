@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/leftmike/sbrt/sandbox"
 )
 
 func TestSandboxEnvExact(t *testing.T) {
@@ -48,7 +50,7 @@ func TestSandboxEnvExact(t *testing.T) {
 		compareEnv(t, se, flags, want)
 	})
 
-	t.Run("proxy and logs", func(t *testing.T) {
+	t.Run("proxy and trace", func(t *testing.T) {
 		withProxy := map[string]string{}
 		for k, v := range want {
 			withProxy[k] = v
@@ -59,9 +61,11 @@ func TestSandboxEnvExact(t *testing.T) {
 		withProxy["NO_PROXY"] = "localhost,127.0.0.1,::1"
 		withProxy["no_proxy"] = "localhost,127.0.0.1,::1"
 		withProxy["NODE_USE_ENV_PROXY"] = "1"
-		compareEnv(t, se, append(flags, "-a", "example.com:443",
-			"--log-files", filepath.Join(se.home, "f.log"),
-			"--log-procs", filepath.Join(se.home, "p.log")), withProxy)
+		for _, kv := range sandbox.TrustEnv() {
+			k, v, _ := strings.Cut(kv, "=")
+			withProxy[k] = v
+		}
+		compareEnv(t, se, append(flags, "-a", "example.com:443"), withProxy)
 	})
 }
 

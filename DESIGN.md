@@ -19,7 +19,7 @@ Why `sbrt` is built the way it is. Most of these explain code that looks more co
 - **Denied files are `/dev/null` on a `nodev` mount**, so opening them fails with `EACCES`. Denied directories are an empty read-only tmpfs.
 - **Ungranted `$HOME` and cwd are empty read-only directories**, so tools that expect them don't crash and writes fail loudly with `EROFS` instead of vanishing.
 - **Symlinks:** a rule's mount destination is where its path resolves inside the sandbox, walking the mounts already placed. With `~/.ssh -> ~/dotfiles/ssh`, `deny = ["~/.ssh"]` lands on `~/dotfiles/ssh` and hides the keys under both names. Mounting at the symlink itself would make bwrap fail. A deny whose target is outside every grant is skipped; the link dangles, which hides it too.
-- **`/run/sbrt` is reserved** for sbrt's binary, the proxy socket and, with `--log-net`, the CA and bundle; a grant that would put host files there is an error.
+- **`/run/sbrt` is reserved** for sbrt's binary, the proxy socket and, while tracing, the CA and bundle; a grant that would put host files there is an error.
 
 ## Running inside the sandbox
 
@@ -52,7 +52,7 @@ A classic-BPF program assembled by hand in pure Go (no cgo or libseccomp), passe
 
 ## Network proxy
 
-- **HTTP forward proxy** (CONNECT plus absolute-URI plain HTTP). Decisions use the CONNECT target or the URL; the port checked is the destination port, and a `Host` header can't change it (Go ignores it on absolute-URI requests, and the URL's host is forwarded). Plain HTTP passes through with `DisableCompression`, since Go's transport would otherwise add `Accept-Encoding: gzip` and decompress the response itself. TLS is only decrypted with `--log-net` (below).
+- **HTTP forward proxy** (CONNECT plus absolute-URI plain HTTP). Decisions use the CONNECT target or the URL; the port checked is the destination port, and a `Host` header can't change it (Go ignores it on absolute-URI requests, and the URL's host is forwarded). Plain HTTP passes through with `DisableCompression`, since Go's transport would otherwise add `Accept-Encoding: gzip` and decompress the response itself. TLS is decrypted while tracing (below).
 - **No DNS lookup for names that can't be allowed.** A name matched by a hostname `deny`, or by no hostname `allow`, is refused without a lookup; otherwise a sandboxed process could leak data through the queries themselves (`<secret>.attacker.example`).
 - **IP and CIDR `allow` entries don't admit hostnames on their own**, since that would mean resolving every name the sandbox asks for. They allow IP-literal requests and unlock private ranges for hostnames a hostname entry already admits.
 - **SSRF and rebinding guard:** after resolving, restricted addresses (loopback, private, link-local and metadata addresses, CGNAT, NAT64 and others) are refused unless an IP or CIDR `allow` entry covers them; a hostname wildcard, even `*`, is never enough. IPv4-mapped addresses are unmapped first. The proxy dials the first allowed address and never re-resolves.
@@ -61,7 +61,9 @@ A classic-BPF program assembled by hand in pure Go (no cgo or libseccomp), passe
 
 ## TLS inspection
 
-`--log-net` turns the proxy into a TLS-terminating one. It's opt-in because it changes the trust model: the proxy becomes the only thing that verifies server certificates.
+Tracing is on by default, and it turns the proxy into a TLS-terminating one. That changes the trust model, since the proxy becomes the only thing that verifies server certificates. It's the default so every run's traffic is visible; `--no-trace` turns it off.
+
+- **Only TLS is intercepted.** The proxy waits for whichever side of a tunnel sends first. A TLS server never speaks first, so data from upstream means a server-speaks-first protocol (SSH, SMTP) and the tunnel is spliced. If the client speaks first, it's intercepted only when its first byte starts a TLS handshake record (`0x16`). There's no timeout, so no protocol is delayed; the losing side's peeked bytes stay buffered and are forwarded.
 
 - **A new CA for every run, key in memory only.** Only the certificate is written, to the run dir (`~/.sbrt/run/<pid>`, inside the masked `~/.sbrt` and removed at exit). There's no persistent CA to steal, install or forget.
 - **The CA is limited by X.509 name constraints** to the `allow` entries (`*.x.com` becomes `x.com`, `api-*.x.com` widens to `x.com`, `*` leaves DNS unconstrained). A kind with no entries is shut off: DNS names are limited to `invalid`, or all IPs are excluded. Go and OpenSSL enforce these, so even a leaked CA is useless outside the allowed hosts. The CA lasts 30 days, since agent sessions can outlast a day; leaves last 24 hours and are re-minted.
@@ -73,15 +75,21 @@ A classic-BPF program assembled by hand in pure Go (no cgo or libseccomp), passe
 - **Logging tees bodies** while they're forwarded, keeping only the first N bytes, so a large or streamed body costs no extra memory or latency. gzip is decoded for the log only.
 - **Rejected alternative: `SSLKEYLOGFILE` and packet capture.** Go ignores the variable, Node needs `--tls-keylog`, and there's no capture point: the sandbox has only loopback and a Unix socket.
 
-## File and process logs
+## Tracing
+
+- **Not in the config.** The config describes what an agent may do, while tracing is about watching it, so it's controlled only by flags and an agent can't turn it off by editing a config.
+- **One file per run**, JSON lines with a `type` on each record, under `~/.sbrt/trace`. `~/.sbrt` is masked, so the sandbox can't read or rewrite traces, and the host writes them (mode 0600, since argv and bodies can hold secrets).
+- **Tracing fails closed.** If seccomp user notification isn't available, `sbrt` refuses to run instead of running untraced.
+
+### File and process records
 
 - **Mechanism: seccomp user notification**, which is unprivileged and pure Go. `strace`, fanotify/inotify, FUSE, eBPF/auditd and `LD_PRELOAD` either need root, can't tell who made an access, miss failed attempts, or are easy to bypass. The proc connector needs `CAP_NET_ADMIN`, `ptrace` is blocked by our own filter, and polling `/proc` misses short-lived processes.
 - **The `__trace` intermediate.** The filter must cover the command but not `__inner`, which answers the notifications (a process trapping its own syscalls would deadlock). Go can't run code between fork and exec, so `__inner` starts `sbrt __trace`, which locks to one OS thread, installs the filter, sends the listener fd back over a socketpair, and execs the command.
-- **The log is visibility, never enforcement.** The mount namespace decides what's reachable, so the race where a path changes between the check and the call doesn't matter. Calls continue with `SECCOMP_USER_NOTIF_FLAG_CONTINUE`.
-- **`io_uring_setup` is refused** while logging, because io_uring opens files without going through seccomp. 32-bit syscalls get `ENOSYS`, because their numbers aren't in the tables.
-- **The host writes the logs** (mode 0600, since argv can hold secrets); records come from `__inner` as JSON lines on fd 7, so the log file never has to be reachable from inside.
+- **The trace is visibility, never enforcement.** The mount namespace decides what's reachable, so the race where a path changes between the check and the call doesn't matter. Calls continue with `SECCOMP_USER_NOTIF_FLAG_CONTINUE`.
+- **`io_uring_setup` is refused** while tracing, because io_uring opens files without going through seccomp. 32-bit syscalls get `ENOSYS`, because their numbers aren't in the tables.
+- **Records come from `__inner`** as JSON lines on fd 7, so the trace file never has to be reachable from inside.
 - **Threads are skipped.** For `clone` the flags are a register, so BPF lets thread creation through. For `clone3` they're in memory BPF can't read, so every `clone3` is trapped and `__inner` drops threads.
-- **Every line carries pid and ppid**, because a child's pid isn't known when its parent's fork is trapped; the child's later lines link it into the tree.
+- **Every record carries pid and ppid**, because a child's pid isn't known when its parent's fork is trapped; the child's later records link it into the tree.
 - **Cost:** about 150 µs per trapped call on WSL2, dominated by context switches. Caching `/proc/<pid>/mem` fds made no measurable difference.
 
 ### Exit statuses

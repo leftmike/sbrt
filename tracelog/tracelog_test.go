@@ -1,6 +1,8 @@
 package tracelog
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -34,14 +36,15 @@ func TestFileLog(t *testing.T) {
 	Consume(strings.NewReader(in), fl, nil, fixed)
 
 	want := strings.Join([]string{
-		"2026-01-02T03:04:05.006 2 openat write /home/u/proj/a.go",
-		"2026-01-02T03:04:05.006 2 newfstatat deny /home/u/.ssh/id",
-		"2026-01-02T03:04:05.006 3 openat outside /etc/shadow",
-		"2026-01-02T03:04:05.006 3 openat outside /etc/shadow",
-		"2026-01-02T03:04:05.006 3 execve sandbox /proc/self/exe",
-		"2026-01-02T03:04:05.006 4 openat read /home/u/a b",
+		`{%[1]s,"type":"file","pid":2,"syscall":"openat","class":"write","path":"/home/u/proj/a.go"}`,
+		`{%[1]s,"type":"file","pid":2,"syscall":"newfstatat","class":"deny","path":"/home/u/.ssh/id"}`,
+		`{%[1]s,"type":"file","pid":3,"syscall":"openat","class":"outside","path":"/etc/shadow"}`,
+		`{%[1]s,"type":"file","pid":3,"syscall":"openat","class":"outside","path":"/etc/shadow"}`,
+		`{%[1]s,"type":"file","pid":3,"syscall":"execve","class":"sandbox","path":"/proc/self/exe"}`,
+		`{%[1]s,"type":"file","pid":4,"syscall":"openat","class":"read","path":"/home/u/a b"}`,
 		"",
 	}, "\n")
+	want = fmt.Sprintf(want, `"time":"2026-01-02T03:04:05.006Z"`)
 	if out.String() != want {
 		t.Errorf("log:\n%s\nwant:\n%s", out.String(), want)
 	}
@@ -67,15 +70,16 @@ func TestProcLog(t *testing.T) {
 	Consume(strings.NewReader(in), nil, pl, fixed)
 
 	want := strings.Join([]string{
-		`2026-01-02T03:04:05.006 9 1 exec /usr/bin/sh ["sh","-c","ls; true"] cwd=/p`,
-		`2026-01-02T03:04:05.006 9 1 fork clone flags=0x11`,
-		`2026-01-02T03:04:05.006 10 9 exec /usr/bin/ls ["ls"] cwd=/p truncated`,
-		`2026-01-02T03:04:05.006 11 9 exec /usr/bin/ls [] cwd=/p`,
-		`2026-01-02T03:04:05.006 9 1 signal kill sig=15 target=10`,
-		`2026-01-02T03:04:05.006 10 9 exit signal=15`,
-		`2026-01-02T03:04:05.006 9 1 exit status=0`,
+		`{%[1]s,"type":"proc","pid":9,"ppid":1,"event":"exec","syscall":"execve","path":"/usr/bin/sh","argv":["sh","-c","ls; true"],"cwd":"/p"}`,
+		`{%[1]s,"type":"proc","pid":9,"ppid":1,"event":"fork","syscall":"clone","flags":17}`,
+		`{%[1]s,"type":"proc","pid":10,"ppid":9,"event":"exec","syscall":"execve","path":"/usr/bin/ls","argv":["ls"],"truncated":true,"cwd":"/p"}`,
+		`{%[1]s,"type":"proc","pid":11,"ppid":9,"event":"exec","syscall":"execve","path":"/usr/bin/ls","cwd":"/p"}`,
+		`{%[1]s,"type":"proc","pid":9,"ppid":1,"event":"signal","syscall":"kill","signal":15,"target":10}`,
+		`{%[1]s,"type":"proc","pid":10,"ppid":9,"event":"exit","status":"signal=15"}`,
+		`{%[1]s,"type":"proc","pid":9,"ppid":1,"event":"exit","status":"status=0"}`,
 		``,
 	}, "\n")
+	want = fmt.Sprintf(want, `"time":"2026-01-02T03:04:05.006Z"`)
 	if out.String() != want {
 		t.Errorf("log:\n%s\nwant:\n%s", out.String(), want)
 	}
@@ -97,5 +101,35 @@ func TestFilesSummary(t *testing.T) {
 	s := FilesSummary([]string{"/etc/shadow", "/h", "/h/x", "/hx"}, "/h", 3)
 	if s != "sbrt: 4 paths outside your grants: /etc/shadow, ~, ~/x, …" {
 		t.Errorf("limit: %q", s)
+	}
+}
+
+func TestSharedTrace(t *testing.T) {
+	p := &policy.Policy{Rules: []policy.Rule{{Path: "/p", Access: policy.Write}}}
+	in := strings.Join([]string{
+		`{"kind":"proc","pid":2,"ppid":1,"syscall":"execve","event":"exec","path":"/bin/x\nforged"}`,
+		`{"kind":"file","pid":2,"syscall":"openat","path":"/p/a"}`,
+	}, "\n")
+	var out strings.Builder
+	w := &LockedWriter{W: &out}
+	code := 3
+	WriteRun(w, RunRecord{Time: fixed(), Event: "start", Argv: []string{"sbrt", "x"}})
+	Consume(strings.NewReader(in), &FileLog{Policy: p, Out: w}, &ProcLog{Out: w}, fixed)
+	WriteRun(w, RunRecord{Time: fixed(), Event: "end", ExitCode: &code})
+
+	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	var types []string
+	for _, l := range lines {
+		var r struct{ Type, Event string }
+		if err := json.Unmarshal([]byte(l), &r); err != nil {
+			t.Fatalf("%q: %v", l, err)
+		}
+		types = append(types, r.Type+"/"+r.Event)
+	}
+	if got := strings.Join(types, " "); got != "run/start proc/exec file/ run/end" {
+		t.Errorf("records: %s\n%s", got, out.String())
+	}
+	if !strings.Contains(lines[3], `"exit_code":3`) {
+		t.Errorf("end: %s", lines[3])
 	}
 }

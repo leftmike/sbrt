@@ -17,12 +17,8 @@ type procLine struct {
 
 func readProcLog(t *testing.T, path string) []procLine {
 	t.Helper()
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var lines []procLine
-	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+	for _, l := range strings.Split(strings.TrimSpace(traceText(t, path, "proc")), "\n") {
 		f := strings.SplitN(l, " ", 5)
 		if len(f) < 4 {
 			t.Fatalf("malformed line %q", l)
@@ -68,7 +64,7 @@ func TestSandboxLogProcsPlanScript(t *testing.T) {
 	for i := 0; i < 30; i++ {
 		logPath := filepath.Join(se.home, "procs.log")
 		os.Remove(logPath)
-		out, code := se.sh(t, script, "-e", "PATH=/usr/bin:/bin", "--log-procs", logPath)
+		out, code := se.sh(t, script, "-e", "PATH=/usr/bin:/bin", "--trace-file", logPath)
 		if code != 0 {
 			t.Fatalf("run %d: exit %d, want 0: logging changed the command's exit code\n%s", i, code, out)
 		}
@@ -145,7 +141,7 @@ func TestSandboxLogProcsExits(t *testing.T) {
 		`/bin/true $(head -c 70000 /dev/zero | tr '\0' a)`,
 		`exit 6`,
 	}, "; ")
-	out, code := se.sh(t, script, "-e", "PATH=/usr/bin:/bin", "--log-procs", logPath)
+	out, code := se.sh(t, script, "-e", "PATH=/usr/bin:/bin", "--trace-file", logPath)
 	if code != 6 {
 		t.Fatalf("exit %d, want 6\n%s", code, out)
 	}
@@ -211,7 +207,7 @@ func TestSandboxLogProcsHeldWaits(t *testing.T) {
 
 	start := time.Now()
 	out, code := se.sh(t, `trap 'echo trapped' USR1; (sleep 0.2; kill -USR1 $$) & sleep 3 & wait $!; echo after`,
-		"-e", "PATH=/usr/bin:/bin", "--log-procs", logPath)
+		"-e", "PATH=/usr/bin:/bin", "--trace-file", logPath)
 	if code != 0 || !strings.Contains(out, "trapped\nafter") {
 		t.Errorf("a trap should run while sh is blocked in wait: exit %d\n%s", code, out)
 	}
@@ -246,7 +242,7 @@ for before in (True, False):
 `
 	se.write(t, filepath.Join(se.proj, "stop.py"), script)
 	start = time.Now()
-	out, err := se.sbrt("--log-procs", logPath, "--", "/usr/bin/python3", "-I", "stop.py")
+	out, err := se.sbrt("--trace-file", logPath, "--", "/usr/bin/python3", "-I", "stop.py")
 	if err != nil || !strings.Contains(out, "stopped True\nexit 4\nstopped True\nexit 5") {
 		t.Errorf("stops must reach a WUNTRACED wait, whether the child stops before or after the wait: %v\n%s", err, out)
 	}
@@ -283,7 +279,7 @@ for a in (["true"], ["sh", "-c", "exit 3"], ["sh", "-c", "kill -9 $$"]): s.run(a
 				t.Skipf("%s not installed", argv[0])
 			}
 			logPath := filepath.Join(se.home, name+".log")
-			out, err := se.sbrt(append([]string{"-e", "PATH=/usr/bin:/bin", "--log-procs", logPath, "--"}, argv...)...)
+			out, err := se.sbrt(append([]string{"-e", "PATH=/usr/bin:/bin", "--trace-file", logPath, "--"}, argv...)...)
 			if err != nil {
 				t.Fatalf("%v\n%s", err, out)
 			}
@@ -310,7 +306,7 @@ func TestSandboxLogProcsPythonThreads(t *testing.T) {
 		t.Skip("python3 not installed")
 	}
 	logPath := filepath.Join(se.home, "procs.log")
-	out, err := se.sbrt("--log-procs", logPath, "--", "/usr/bin/python3", "-c",
+	out, err := se.sbrt("--trace-file", logPath, "--", "/usr/bin/python3", "-c",
 		`import threading; ts=[threading.Thread(target=lambda: None) for _ in range(8)]; [t.start() for t in ts]; [t.join() for t in ts]`)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)

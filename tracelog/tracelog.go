@@ -1,6 +1,7 @@
 package tracelog
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,8 +18,6 @@ import (
 )
 
 var SandboxLocal = []string{"/proc", "/dev", "/tmp", "/run/sbrt"}
-
-const timeFormat = "2006-01-02T15:04:05.000"
 
 type LockedWriter struct {
 	mu sync.Mutex
@@ -69,9 +68,18 @@ type FileLog struct {
 	missed counter
 }
 
+type fileRecord struct {
+	Time    time.Time `json:"time"`
+	Type    string    `json:"type"`
+	Pid     uint32    `json:"pid"`
+	Syscall string    `json:"syscall,omitempty"`
+	Class   string    `json:"class"`
+	Path    string    `json:"path"`
+}
+
 func (l *FileLog) add(now time.Time, r inner.Record) {
 	class := l.Policy.Classify(r.Path, SandboxLocal)
-	fmt.Fprintf(l.Out, "%s %d %s %s %s\n", now.Format(timeFormat), r.Pid, r.Syscall, class, logPath(r.Path))
+	writeRecord(l.Out, fileRecord{Time: now, Type: "file", Pid: r.Pid, Syscall: r.Syscall, Class: class, Path: r.Path})
 	if class == policy.ClassDeny || class == policy.ClassOutside {
 		l.missed.add(r.Path)
 	}
@@ -87,48 +95,78 @@ type ProcLog struct {
 	execs counter
 }
 
+type procRecord struct {
+	Time      time.Time `json:"time"`
+	Type      string    `json:"type"`
+	Pid       uint32    `json:"pid"`
+	PPid      uint32    `json:"ppid,omitempty"`
+	Event     string    `json:"event"`
+	Syscall   string    `json:"syscall,omitempty"`
+	Path      string    `json:"path,omitempty"`
+	Argv      []string  `json:"argv,omitempty"`
+	Truncated bool      `json:"truncated,omitempty"`
+	Cwd       string    `json:"cwd,omitempty"`
+	Flags     uint64    `json:"flags,omitempty"`
+	Signal    int       `json:"signal,omitempty"`
+	Target    int32     `json:"target,omitempty"`
+	Status    string    `json:"status,omitempty"`
+}
+
 func (l *ProcLog) add(now time.Time, r inner.Record) {
-	var details string
+	rec := procRecord{Time: now, Type: "proc", Pid: r.Pid, PPid: r.PPid, Event: r.Event}
 	switch r.Event {
 	case "exec":
-		details = fmt.Sprintf("%s %s cwd=%s", logPath(r.Path), jsonArray(r.Argv), logPath(r.Cwd))
-		if r.Truncated {
-			details += " truncated"
-		}
+		rec.Syscall, rec.Path, rec.Argv, rec.Truncated, rec.Cwd = r.Syscall, r.Path, r.Argv, r.Truncated, r.Cwd
 		l.execs.add(path.Base(r.Path))
 	case "fork":
-		details = r.Syscall
-		if r.Flags != 0 {
-			details += fmt.Sprintf(" flags=%#x", r.Flags)
-		}
+		rec.Syscall, rec.Flags = r.Syscall, r.Flags
 	case "signal":
-		details = fmt.Sprintf("%s sig=%d target=%d", r.Syscall, r.Signal, r.Target)
+		rec.Syscall, rec.Signal, rec.Target = r.Syscall, r.Signal, r.Target
 	case "exit":
-		details = r.Status
+		rec.Status = r.Status
 	default:
 		return
 	}
-	fmt.Fprintf(l.Out, "%s %d %d %s %s\n", now.Format(timeFormat), r.Pid, r.PPid, r.Event, details)
+	writeRecord(l.Out, rec)
 }
 
-// logPath quotes paths that could break a log line or be mistaken for a quoted
-// one; names come from inside the sandbox and must not be able to forge lines.
+type RunRecord struct {
+	Time     time.Time `json:"time"`
+	Type     string    `json:"type"`
+	Event    string    `json:"event"`
+	Argv     []string  `json:"argv,omitempty"`
+	Cwd      string    `json:"cwd,omitempty"`
+	Config   string    `json:"config,omitempty"`
+	Version  string    `json:"version,omitempty"`
+	ExitCode *int      `json:"exit_code,omitempty"`
+	Error    string    `json:"error,omitempty"`
+}
+
+func WriteRun(w io.Writer, r RunRecord) error {
+	r.Type = "run"
+	return writeRecord(w, r)
+}
+
+// writeRecord writes one JSON line in a single Write, so records from
+// concurrent writers sharing a LockedWriter never interleave.
+func writeRecord(w io.Writer, v any) error {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return err
+	}
+	_, err := w.Write(b.Bytes())
+	return err
+}
+
+// logPath quotes paths that could break a summary line or be mistaken for a
+// quoted one; names come from inside the sandbox.
 func logPath(p string) string {
 	if strings.HasPrefix(p, `"`) || strings.IndexFunc(p, unicode.IsControl) >= 0 {
 		return strconv.Quote(p)
 	}
 	return p
-}
-
-func jsonArray(ss []string) string {
-	if ss == nil {
-		ss = []string{}
-	}
-	var b strings.Builder
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	enc.Encode(ss)
-	return strings.TrimSuffix(b.String(), "\n")
 }
 
 func (l *ProcLog) Summary(limit int) string {

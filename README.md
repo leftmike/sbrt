@@ -48,7 +48,7 @@ network {
 
 - **Paths:** `~` is your home directory, and relative paths are relative to the current directory. The most specific path wins, so `read = [".git/hooks"]` makes hooks read-only inside a writable project. If a path is listed more than once, the most restrictive entry wins.
 - **Env:** `NAME` passes the host value through, `PREFIX*` passes through every matching variable, and `NAME=VALUE` sets a value.
-- **Network:** patterns are `HOST[:PORT]`, and no port means any port. In a hostname, `*` matches within one label, and a leading `*.` matches any subdomain. `deny` always wins over `allow`. IPs and CIDRs work too. Private and loopback addresses need an explicit IP or CIDR `allow` entry. `passthrough` uses the same patterns and only matters with `--log-net` (see below).
+- **Network:** patterns are `HOST[:PORT]`, and no port means any port. In a hostname, `*` matches within one label, and a leading `*.` matches any subdomain. `deny` always wins over `allow`. IPs and CIDRs work too. Private and loopback addresses need an explicit IP or CIDR `allow` entry. `passthrough` uses the same patterns and lists hosts to tunnel without decrypting (see below).
 
 Flags add to the config for a single run:
 
@@ -60,48 +60,42 @@ Flags add to the config for a single run:
 -a, --allow-net PATTERN  allow network access to HOST[:PORT]
 -x, --deny-net PATTERN   deny network access to HOST[:PORT]
     --passthrough-net PATTERN
-                         with --log-net, tunnel HOST[:PORT] without decrypting it
+                         tunnel HOST[:PORT] without decrypting it
 -c, --config FILE        use this config file instead of ~/.sbrt/sbrt.hcl
-    --log-files FILE     log every path the command tries to use
-    --log-procs FILE     log the processes the command forks, execs and signals
-    --log-net FILE       decrypt and log the command's HTTP and HTTPS requests
-    --log-net-bodies N   log up to N bytes of each body (default 65536; 0 for none)
+    --trace-file FILE    write the trace to FILE instead of ~/.sbrt/trace
+    --no-trace           don't trace files, processes or network requests
     --dry-run            print the resolved policy and bwrap command
 -v                       verbose
 ```
 
-## Seeing what was blocked
+## Tracing
 
-When a run ends, `sbrt` lists the hosts it blocked:
+Every run is traced to `~/.sbrt/trace/<time>-<pid>.jsonl` (mode 0600, in a 0700 directory the sandbox can't see). `--trace-file FILE` writes it somewhere else, and `--no-trace` turns tracing off. Tracing isn't part of the config file, since it isn't a permission.
+
+The trace is one JSON object per line, each with `time` and `type`:
+
+- `run`: the first record has sbrt's arguments, the working directory, the config file and the sbrt version; the last has the exit code, or the error if the sandbox failed.
+- `file`: each path the command tried to use, with the syscall and a class: `read`, `write`, `deny`, `outside` (not granted), `sbrt` or `sandbox`.
+- `proc`: each exec (with its arguments and working directory), fork, exit and signal.
+- `net`: each decrypted request with method, URL, status, headers and the first 64 KiB of each body, plus connects, passthrough tunnels, blocked connections and failed TLS handshakes.
+
+When a run ends, `sbrt` lists the hosts it blocked and any hosts whose TLS interception failed:
 
 ```
 sbrt: blocked 2 hosts: sentry.io:443, github.com:22
 ```
 
-To see file and process activity, log it:
+With `-v` it also prints where the trace is, the processes it ran, the requests it made and the paths outside your grants, such as `sbrt: 3 paths outside your grants: …`.
 
-```
-sbrt --log-files files.log --log-procs procs.log -- npm test
-```
+Tracing needs Linux 5.5 or newer; on older kernels `sbrt` refuses to run unless you pass `--no-trace`. Traces are never deleted, so clean up `~/.sbrt/trace` yourself.
 
-- `files.log` records each path the command tried to use, labelled `read`, `write`, `deny` or `outside` (not granted).
-- `procs.log` records each exec (with its arguments), fork, exit and signal.
+### TLS inspection
 
-Each log ends with a summary on stderr, such as `sbrt: 3 paths outside your grants: …` or `sbrt: ran 12 processes: …`. Logging slows down commands that touch many files, and needs Linux 5.5 or newer.
+When the config allows any network access, the proxy decrypts HTTPS so it can trace requests. `sbrt` makes a new CA for each run, keeps its key in memory, and makes the sandbox trust it. It binds a bundle of your system roots plus that CA over the system CA bundle, and sets `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `REQUESTS_CA_BUNDLE`, `PIP_CERT`, `AWS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS`, which then can't be listed in `env`. The CA can only sign names in `network.allow`. The proxy checks each server's real certificate against your host's roots (including a host `SSL_CERT_FILE`), and refuses a request whose `Host` header or TLS server name differs from the host it connected to. Tunnels whose traffic isn't TLS pass through untouched.
 
-## Logging network traffic
-
-```
-sbrt --log-net net.log -- claude
-```
-
-With `--log-net`, the proxy decrypts HTTPS and writes every request to `net.log` as JSON lines: method, URL, status, headers, and the first 64 KiB of each body (`--log-net-bodies N` to change it, 0 for sizes only). Blocked connections and failed TLS handshakes are logged too, and the run ends with a summary such as `sbrt: 214 requests to 3 hosts: api.anthropic.com (201), …`.
-
-How it works: `sbrt` makes a new CA for each run, keeps its key in memory, and makes the sandbox trust it. It binds a bundle of your system roots plus that CA over the system CA bundle, and sets `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `REQUESTS_CA_BUNDLE`, `PIP_CERT`, `AWS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS`, which then can't be listed in `env`. The CA can only sign names in `network.allow`. The proxy checks each server's real certificate against your host's roots (including a host `SSL_CERT_FILE`), and refuses a request whose `Host` header or TLS server name differs from the host it connected to.
-
-- **Secrets:** `Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, and headers or query parameters with names containing `token`, `secret`, `key`, `password`, `auth`, `sig`, `session` or `credential` are written as `<redacted N bytes>`. Bodies are not redacted and can hold secrets, such as OAuth token exchanges, so the log is written with mode 0600.
-- **Passthrough:** clients that pin certificates, use client certificates, or ignore the variables above fail. The summary lists those hosts. Add them to `network.passthrough` or `--passthrough-net` to tunnel them without decrypting; the log then records only bytes sent and received.
-- **Not covered:** Java (its own keystore), Python code using `certifi` without `REQUESTS_CA_BUNDLE`, and programs that read OpenSSL's hashed `/etc/ssl/certs` directory instead of the bundle file. `--dry-run --log-net FILE` shows the bundles and variables that would be set.
+- **Secrets:** `Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, and headers or query parameters with names containing `token`, `secret`, `key`, `password`, `auth`, `sig`, `session` or `credential` are written as `<redacted N bytes>`. Bodies are not redacted and can hold secrets, such as OAuth token exchanges.
+- **Passthrough:** clients that pin certificates, use client certificates, or ignore the variables above fail. The end-of-run summary lists those hosts. Add them to `network.passthrough` or `--passthrough-net` to tunnel them without decrypting; the trace then records only bytes sent and received.
+- **Not covered:** Java (its own keystore), Python code using `certifi` without `REQUESTS_CA_BUNDLE`, and programs that read OpenSSL's hashed `/etc/ssl/certs` directory instead of the bundle file. `--dry-run` shows the bundles and variables that would be set.
 
 ## Exit codes
 
@@ -115,11 +109,12 @@ How it works: `sbrt` makes a new CA for each run, keeps its key in memory, and m
 - **`HOME`, `TMPDIR` and the proxy variables are set by `sbrt`** and can't be listed in `env`. The proxy variables are set only when `network.allow` is non-empty. Programs that ignore them can't connect.
 - **No ssh.** Use git over https. If you grant ssh keys, you can route ssh through the proxy with OpenBSD netcat, with the host and port 22 in `allow`: `ssh -o ProxyCommand='nc -X connect -x 127.0.0.1:3128 %h %p' …`
 - **If the sandbox won't start**, `sbrt` prints hints about sysctls that block unprivileged user namespaces, such as `kernel.apparmor_restrict_unprivileged_userns=1` on Ubuntu 24.04.
-- **Logging limitations:**
-  - The file log records attempts, not results.
-  - While logging, `io_uring` is refused (programs fall back to normal syscalls), and 32-bit programs don't run.
-  - In the process log, an exit status occasionally shows as `?` when the parent reaped the child in a way `sbrt` couldn't see.
-  - A program whose signal handlers don't use `SA_RESTART` can see a stray `EINTR` while logging is on.
-  - The process log can contain secrets passed on command lines, so it's written with mode 0600.
+- **Tracing limitations:**
+  - Tracing slows down commands that touch many files.
+  - `file` records are attempts, not results.
+  - While tracing, `io_uring` is refused (programs fall back to normal syscalls), and 32-bit programs don't run.
+  - An exit status occasionally shows as `?` when the parent reaped the child in a way `sbrt` couldn't see.
+  - A program whose signal handlers don't use `SA_RESTART` can see a stray `EINTR` while tracing is on.
+  - Traces can contain secrets from command lines and request bodies.
 
 See [DESIGN.md](DESIGN.md) for why `sbrt` works the way it does.

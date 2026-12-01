@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/leftmike/sbrt/config"
 	"github.com/leftmike/sbrt/policy"
@@ -97,16 +99,20 @@ func TestNoCommand(t *testing.T) {
 }
 
 type fakeSandbox struct {
-	policy *policy.Policy
-	ro     sandbox.RunOptions
-	trust  []string
-	code   int
-	err    error
+	policy  *policy.Policy
+	ro      sandbox.RunOptions
+	trust   []string
+	records string
+	code    int
+	err     error
 }
 
 func (f *fakeSandbox) Run(ctx context.Context, p *policy.Policy, ro sandbox.RunOptions) (int, error) {
 	f.policy = p
 	f.ro = ro
+	if ro.Trace != nil {
+		ro.Trace(strings.NewReader(f.records))
+	}
 	if ro.Trust.Bundle != "" {
 		for _, path := range []string{ro.Trust.Cert, ro.Trust.Bundle} {
 			b, err := os.ReadFile(path)
@@ -583,7 +589,7 @@ func TestRunInspectWritesTrust(t *testing.T) {
 	fake := &fakeSandbox{}
 	ta.sandbox = func() (sandbox.Sandbox, error) { return fake, nil }
 
-	if code := ta.main([]string{"-w", ".", "-a", "example.com:443", "--log-net", "net.log", "true"}); code != 0 {
+	if code := ta.main([]string{"-w", ".", "-a", "example.com:443", "true"}); code != 0 {
 		t.Fatalf("exit %d: %s", code, ta.errOut)
 	}
 	if !fake.policy.Inspect || len(fake.trust) != 2 {
@@ -598,45 +604,163 @@ func TestRunInspectWritesTrust(t *testing.T) {
 	}
 
 	fake.trust = nil
-	if fi, err := os.Stat(filepath.Join(ta.proj, "net.log")); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Errorf("net.log: %v %v", fi, err)
-	}
-	if code := ta.main([]string{"-w", ".", "--log-net", "net.log", "true"}); code != 0 || fake.ro.Trust.Bundle != "" {
+	if code := ta.main([]string{"-w", ".", "true"}); code != 0 || fake.ro.Trust.Bundle != "" {
 		t.Errorf("no allow entries: exit %d, trust %+v", code, fake.ro.Trust)
 	}
 }
 
-func TestLogNetBodiesFlag(t *testing.T) {
+func traceRecords(t *testing.T, path string) []map[string]any {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recs []map[string]any
+	for _, l := range strings.Split(strings.TrimSuffix(string(b), "\n"), "\n") {
+		var r map[string]any
+		if err := json.Unmarshal([]byte(l), &r); err != nil {
+			t.Fatalf("%q: %v", l, err)
+		}
+		recs = append(recs, r)
+	}
+	return recs
+}
+
+func TestTraceByDefault(t *testing.T) {
 	ta := newTestApp(t)
-	ta.sandbox = func() (sandbox.Sandbox, error) { return &fakeSandbox{}, nil }
-	if code := ta.main([]string{"-w", ".", "--log-net-bodies", "-1", "true"}); code != exitSetup ||
-		!strings.Contains(ta.errOut.String(), "--log-net-bodies") {
+	ta.now = func() time.Time { return time.Date(2026, 11, 30, 14, 25, 1, 0, time.Local) }
+	fake := &fakeSandbox{code: 3, records: `{"kind":"proc","pid":2,"ppid":1,"syscall":"execve","event":"exec","path":"/bin/x"}
+{"kind":"file","pid":2,"syscall":"openat","path":"/etc/shadow"}
+`}
+	ta.sandbox = func() (sandbox.Sandbox, error) { return fake, nil }
+
+	if code := ta.main([]string{"-w", ".", "-a", "example.com:443", "--", "make", "x"}); code != 3 {
+		t.Fatalf("exit %d: %s", code, ta.errOut)
+	}
+	if !fake.ro.TraceFiles || !fake.ro.TraceProcs || !fake.policy.Inspect {
+		t.Errorf("tracing not on by default: %+v inspect %v", fake.ro, fake.policy.Inspect)
+	}
+	dir := filepath.Join(ta.home, ".sbrt", "trace")
+	path := filepath.Join(dir, fmt.Sprintf("20261130-142501-%d.jsonl", os.Getpid()))
+	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("trace dir: %v %v", fi, err)
+	}
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("trace file: %v %v", fi, err)
+	}
+	recs := traceRecords(t, path)
+	var types []string
+	for _, r := range recs {
+		types = append(types, fmt.Sprint(r["type"], "/", r["event"]))
+	}
+	if got := strings.Join(types, " "); got != "run/start proc/exec file/<nil> run/end" {
+		t.Errorf("records: %s", got)
+	}
+	if fmt.Sprint(recs[0]["argv"]) != "[sbrt -w . -a example.com:443 -- make x]" || recs[0]["cwd"] != ta.proj {
+		t.Errorf("start: %v", recs[0])
+	}
+	if recs[3]["exit_code"] != 3.0 {
+		t.Errorf("end: %v", recs[3])
+	}
+	if ta.errOut.String() != "" {
+		t.Errorf("summaries without -v: %s", ta.errOut)
+	}
+
+	ta.main([]string{"-v", "-w", ".", "true"})
+	for _, want := range []string{"ran 1 process", "1 path outside your grants: /etc/shadow", "sbrt: trace in " + path} {
+		if !strings.Contains(ta.errOut.String(), want) {
+			t.Errorf("-v: missing %q in %s", want, ta.errOut)
+		}
+	}
+}
+
+func TestNoTrace(t *testing.T) {
+	ta := newTestApp(t)
+	fake := &fakeSandbox{}
+	ta.sandbox = func() (sandbox.Sandbox, error) { return fake, nil }
+	ta.checkTrace = func() error { return errors.New("no seccomp") }
+
+	if code := ta.main([]string{"--no-trace", "-w", ".", "-a", "example.com:443", "true"}); code != 0 {
+		t.Fatalf("exit %d: %s", code, ta.errOut)
+	}
+	if fake.ro.Trace != nil || fake.ro.TraceFiles || fake.ro.TraceProcs || fake.policy.Inspect || fake.ro.Trust.Cert != "" {
+		t.Errorf("--no-trace still traces: %+v inspect %v", fake.ro, fake.policy.Inspect)
+	}
+	if _, err := os.Stat(filepath.Join(ta.home, ".sbrt", "trace")); !os.IsNotExist(err) {
+		t.Errorf("trace dir created: %v", err)
+	}
+}
+
+func TestTraceFile(t *testing.T) {
+	ta := newTestApp(t)
+	fake := &fakeSandbox{}
+	ta.sandbox = func() (sandbox.Sandbox, error) { return fake, nil }
+	ta.write(t, filepath.Join(ta.proj, "t.jsonl"), "old contents\n")
+
+	if code := ta.main([]string{"--trace-file", "t.jsonl", "-w", ".", "true"}); code != 0 {
+		t.Fatalf("exit %d: %s", code, ta.errOut)
+	}
+	if recs := traceRecords(t, filepath.Join(ta.proj, "t.jsonl")); len(recs) != 2 || recs[0]["event"] != "start" {
+		t.Errorf("records: %v", recs)
+	}
+	if _, err := os.Stat(filepath.Join(ta.home, ".sbrt", "trace")); !os.IsNotExist(err) {
+		t.Errorf("default trace dir created: %v", err)
+	}
+
+	if code := ta.main([]string{"--trace-file", "t.jsonl", "--no-trace", "-w", ".", "true"}); code != exitSetup ||
+		!strings.Contains(ta.errOut.String(), "--trace-file and --no-trace") {
 		t.Errorf("exit %d: %s", code, ta.errOut)
 	}
 }
 
-func TestDryRunLogNet(t *testing.T) {
+func TestTraceUnsupported(t *testing.T) {
+	ta := newTestApp(t)
+	fake := &fakeSandbox{}
+	ta.sandbox = func() (sandbox.Sandbox, error) { return fake, nil }
+	ta.checkTrace = func() error { return errors.New("tracing needs Linux 5.5 or newer; use --no-trace") }
+
+	if code := ta.main([]string{"-w", ".", "true"}); code != exitSetup ||
+		!strings.Contains(ta.errOut.String(), "use --no-trace") {
+		t.Errorf("exit %d: %s", code, ta.errOut)
+	}
+	if fake.policy != nil {
+		t.Error("ran the command without tracing")
+	}
+	if _, err := os.Stat(filepath.Join(ta.home, ".sbrt", "trace")); !os.IsNotExist(err) {
+		t.Errorf("trace dir created: %v", err)
+	}
+}
+
+func TestDryRunTrace(t *testing.T) {
 	ta := newTestApp(t)
 	code := ta.main([]string{"--dry-run", "-w", ".", "-a", "example.com:443", "--passthrough-net", "pinned.com",
-		"--log-net", "net.log", "--log-net-bodies", "100", "--", "true"})
+		"--", "true"})
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, ta.errOut)
 	}
 	out := ta.out.String()
-	for _, want := range []string{"passthrough pinned.com", "tls inspection:",
-		"log    " + filepath.Join(ta.proj, "net.log") + " (bodies up to 100 bytes)", "ca     /run/sbrt/ca.pem",
+	for _, want := range []string{"passthrough pinned.com", "\ntrace:\n",
+		"file   " + filepath.Join(ta.home, ".sbrt", "trace", "<time>-<pid>.jsonl"),
+		"bodies up to 65536 bytes", "ca     /run/sbrt/ca.pem",
 		"env    SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "--ro-bind", "/run/sbrt/ca-bundle.pem"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(ta.proj, "net.log")); err == nil {
-		t.Error("--dry-run created the log file")
+	if _, err := os.Stat(filepath.Join(ta.home, ".sbrt", "trace")); err == nil {
+		t.Error("--dry-run created the trace dir")
 	}
 
 	ta.out.Reset()
-	if code := ta.main([]string{"--dry-run", "-w", ".", "--log-net", "net.log", "--", "true"}); code != 0 ||
-		!strings.Contains(ta.out.String(), "(off: no network access is allowed)") {
+	if code := ta.main([]string{"--dry-run", "-w", ".", "--trace-file", "t.jsonl", "--", "true"}); code != 0 ||
+		!strings.Contains(ta.out.String(), "file   "+filepath.Join(ta.proj, "t.jsonl")) ||
+		!strings.Contains(ta.out.String(), "tls    (off: no network access is allowed)") {
+		t.Errorf("exit %d:\n%s", code, ta.out)
+	}
+
+	ta.out.Reset()
+	if code := ta.main([]string{"--dry-run", "-w", ".", "-a", "example.com:443", "--no-trace", "--", "true"}); code != 0 ||
+		!strings.Contains(ta.out.String(), "\ntrace: off\n") || strings.Contains(ta.out.String(), "ca-bundle.pem") {
 		t.Errorf("exit %d:\n%s", code, ta.out)
 	}
 }

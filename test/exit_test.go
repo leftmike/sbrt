@@ -50,8 +50,7 @@ func TestSandboxExitCodeRange(t *testing.T) {
 
 func TestSandboxExitCodesWithEverythingOn(t *testing.T) {
 	se := newSandboxEnv(t)
-	flags := []string{"-a", "example.com:443", "--log-files", filepath.Join(se.proj, "f.log"),
-		"--log-procs", filepath.Join(se.proj, "p.log")}
+	flags := []string{"-a", "example.com:443"}
 	for script, want := range map[string]int{
 		"exit 0":           0,
 		"exit 42":          42,
@@ -60,7 +59,7 @@ func TestSandboxExitCodesWithEverythingOn(t *testing.T) {
 		"(exit 3); exit 9": 9,
 	} {
 		if out, code := se.sh(t, script, flags...); code != want {
-			t.Errorf("%q with proxy and logs: exit %d, want %d\n%s", script, code, want, out)
+			t.Errorf("%q with proxy and trace: exit %d, want %d\n%s", script, code, want, out)
 		}
 	}
 }
