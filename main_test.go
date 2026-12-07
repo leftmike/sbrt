@@ -752,7 +752,7 @@ func TestDryRunTrace(t *testing.T) {
 	out := ta.out.String()
 	for _, want := range []string{"passthrough pinned.com", "\ntrace:\n",
 		"file   " + filepath.Join(ta.home, ".sbrt", "trace", "<time>-<pid>.jsonl"),
-		"bodies up to 65536 bytes", "ca     /run/sbrt/ca.pem",
+		"bodies up to 131072 bytes", "ca     /run/sbrt/ca.pem",
 		"env    SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "--ro-bind", "/run/sbrt/ca-bundle.pem"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)

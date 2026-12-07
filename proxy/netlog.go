@@ -16,7 +16,7 @@ import (
 	"unicode/utf8"
 )
 
-const DefaultBodyLimit = 64 << 10
+const DefaultBodyLimit = 128 << 10
 
 type NetLog struct {
 	Out       io.Writer

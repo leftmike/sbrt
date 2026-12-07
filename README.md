@@ -77,7 +77,7 @@ The trace is one JSON object per line, each with `time` and `type`:
 - `run`: the first record has sbrt's arguments, the working directory, the config file and the sbrt version; the last has the exit code, or the error if the sandbox failed.
 - `file`: each path the command tried to use, with the syscall and a class: `read`, `write`, `deny`, `outside` (not granted), `sbrt` or `sandbox`.
 - `proc`: each exec (with its arguments and working directory), fork, exit and signal.
-- `net`: each decrypted request with method, URL, status, headers and the first 64 KiB of each body, plus connects, passthrough tunnels, blocked connections and failed TLS handshakes.
+- `net`: each decrypted request with method, URL, status, headers and the first 128 KiB of each body, plus connects, passthrough tunnels, blocked connections and failed TLS handshakes.
 
 When a run ends, `sbrt` lists the hosts it blocked and any hosts whose TLS interception failed:
 
