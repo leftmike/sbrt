@@ -22,6 +22,25 @@ var homeSecrets = []string{
 
 var baseEnv = []string{
 	"PATH", "TERM", "COLORTERM", "LANG", "LC_*", "TZ", "USER", "LOGNAME", "SHELL",
+	"EDITOR", "VISUAL", "PAGER", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+	"GOPATH", "GOROOT", "GOFLAGS", "GOPROXY", "GOPRIVATE", "GOTOOLCHAIN",
+	"CARGO_HOME", "RUSTUP_HOME", "NVM_DIR", "PYENV_ROOT", "VIRTUAL_ENV", "JAVA_HOME",
+}
+
+var devCaches = []string{
+	"~/.cache", "~/go", "~/.cargo/registry", "~/.cargo/git", "~/.npm",
+	"~/.local/share/pnpm", "~/.yarn", "~/.m2", "~/.gradle", "~/.gem", "~/.bundle",
+}
+
+var devHosts = []string{
+	"github.com:443", "*.github.com:443", "*.githubusercontent.com:443",
+	"gitlab.com:443", "bitbucket.org:443",
+	"proxy.golang.org:443", "sum.golang.org:443", "storage.googleapis.com:443",
+	"registry.npmjs.org:443", "registry.yarnpkg.com:443",
+	"pypi.org:443", "files.pythonhosted.org:443",
+	"crates.io:443", "index.crates.io:443", "static.crates.io:443", "static.rust-lang.org:443",
+	"rubygems.org:443", "index.rubygems.org:443",
+	"repo.maven.apache.org:443", "repo1.maven.org:443", "plugins.gradle.org:443", "services.gradle.org:443",
 }
 
 func InitTemplate(goos string, exists func(string) bool) string {
@@ -45,6 +64,10 @@ func InitTemplate(goos string, exists func(string) bool) string {
 
 	w("write = [\n")
 	w("  \".\",\n")
+	w("  # build and package caches; missing paths are skipped\n")
+	for _, p := range devCaches {
+		w("  %q,\n", p)
+	}
 	w("]\n\n")
 
 	w("deny = [\n")
@@ -61,9 +84,11 @@ func InitTemplate(goos string, exists func(string) bool) string {
 	w("]\n\n")
 
 	w("network {\n")
+	w("  # Code hosts and package registries. \"*\" allows every host.\n")
 	w("  allow = [\n")
-	w("    # \"api.anthropic.com:443\",\n")
-	w("    # \"*.github.com\",\n")
+	for _, h := range devHosts {
+		w("    %q,\n", h)
+	}
 	w("  ]\n")
 	w("  deny = [\n")
 	w("    # \"gist.github.com\",\n")

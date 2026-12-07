@@ -24,7 +24,7 @@ sbrt -- make test               # run a command in the sandbox
 sbrt --dry-run -- make test     # show what would be granted, and the bwrap command
 ```
 
-The config `sbrt init` writes grants read access to system paths and your home directory, write access to the current directory, and hides common secret locations such as `~/.ssh` and `~/.aws`. It allows no network access. Edit it to suit.
+The config `sbrt init` writes grants read access to system paths and your home directory, write access to the current directory and common build and package caches (`~/.cache`, `~/go`, `~/.npm`, `~/.cargo/registry` and others), and hides common secret locations such as `~/.ssh` and `~/.aws`. It passes through common editor and toolchain variables (`EDITOR`, `GOPATH`, `CARGO_HOME`, `VIRTUAL_ENV` and others), and allows HTTPS to GitHub, GitLab, Bitbucket and the Go, npm, PyPI, crates.io, RubyGems and Maven registries. Edit it to suit.
 
 ## Configuration
 

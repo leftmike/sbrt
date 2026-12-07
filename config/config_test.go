@@ -131,7 +131,7 @@ func TestInitTemplate(t *testing.T) {
 	if !eq(values(cfg.Read), []string{"/usr", "/lib64", "/etc/ssl", "~"}) {
 		t.Errorf("read: %v", values(cfg.Read))
 	}
-	if !eq(values(cfg.Write), []string{"."}) {
+	if !eq(values(cfg.Write), append([]string{"."}, devCaches...)) {
 		t.Errorf("write: %v", values(cfg.Write))
 	}
 	if !eq(values(cfg.Deny), homeSecrets) {
@@ -140,8 +140,11 @@ func TestInitTemplate(t *testing.T) {
 	if !eq(values(cfg.Env), baseEnv) {
 		t.Errorf("env: %v", values(cfg.Env))
 	}
-	if len(cfg.Allow) != 0 || len(cfg.DenyNet) != 0 || len(cfg.Passthrough) != 0 {
-		t.Errorf("network should be empty")
+	if !eq(values(cfg.Allow), devHosts) {
+		t.Errorf("allow: %v", values(cfg.Allow))
+	}
+	if len(cfg.DenyNet) != 0 || len(cfg.Passthrough) != 0 {
+		t.Errorf("network deny and passthrough should be empty")
 	}
 	if !strings.Contains(src, "passthrough = [") {
 		t.Errorf("template should show passthrough")

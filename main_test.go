@@ -304,8 +304,8 @@ func TestInitStdoutRoundTrips(t *testing.T) {
 	if err != nil {
 		t.Fatalf("init -o - output does not parse: %v", err)
 	}
-	if len(cfg.Write) != 1 || cfg.Write[0].Value != "." {
-		t.Errorf("write: %+v", cfg.Write)
+	if len(cfg.Write) == 0 || cfg.Write[0].Value != "." || len(cfg.Allow) == 0 {
+		t.Errorf("write: %+v, allow: %+v", cfg.Write, cfg.Allow)
 	}
 	if _, err := os.Stat(filepath.Join(ta.home, ".sbrt")); err == nil {
 		t.Error("init -o - must not create ~/.sbrt")

@@ -74,6 +74,14 @@ func newSandboxEnv(t *testing.T) *sandboxEnv {
 	if out, err := se.sbrt("init"); err != nil {
 		t.Fatalf("init: %v\n%s", err, out)
 	}
+	global := filepath.Join(se.home, ".sbrt", "sbrt.hcl")
+	b, err := os.ReadFile(global)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, rest, _ := strings.Cut(string(b), "  allow = [\n")
+	_, tail, _ := strings.Cut(rest, "  ]\n")
+	se.write(t, global, head+"  allow = [\n  ]\n"+tail)
 	return se
 }
 
