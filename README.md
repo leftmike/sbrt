@@ -72,12 +72,20 @@ Flags add to the config for a single run:
 
 Every run is traced to `~/.sbrt/trace/<time>-<pid>.jsonl` (mode 0600, in a 0700 directory the sandbox can't see), and `~/.sbrt/trace/latest` links to the newest one. `--trace-file FILE` writes it somewhere else, and `--no-trace` turns tracing off. Tracing isn't part of the config file, since it isn't a permission.
 
-The trace is one JSON object per line, each with `time` and `type`:
+The trace is in the [OpenTelemetry file format](https://opentelemetry.io/docs/specs/otel/protocol/file-exporter/): each line is an OTLP JSON `LogsData` with one log record. The resource has `service.name` (`sbrt`), `service.version`, `service.instance.id` (unique per run) and `process.pid`. Each record has a time, a severity (WARN for denied or ungranted paths, blocked connections and failed requests), a short text body, and an `eventName`:
 
-- `run`: the first record has sbrt's arguments, the working directory, the config file and the sbrt version; the last has the exit code, or the error if the sandbox failed.
-- `file`: each path the command tried to use, with the syscall and a class: `read`, `write`, `deny`, `outside` (not granted), `sbrt` or `sandbox`.
-- `proc`: each exec (with its arguments and working directory), fork, exit and signal.
-- `net`: each decrypted request with method, URL, status, headers and the first 128 KiB of each body, plus connects, passthrough tunnels, blocked connections and failed TLS handshakes.
+- `sbrt.run.start`, `sbrt.run.end`: the first record has sbrt's arguments, the working directory and the config file; the last has the exit code, or the error if the sandbox failed.
+- `sbrt.file`: each path the command tried to use, with the pid, the syscall and a class: `read`, `write`, `deny`, `outside` (not granted), `sbrt` or `sandbox`.
+- `sbrt.proc.exec`, `.fork`, `.exit`, `.signal`: each exec (with its arguments and working directory), fork, exit and signal.
+- `sbrt.net.request`: each decrypted request with method, URL, status, headers (`http.request.header.*`) and the first 128 KiB of each body. `sbrt.net.connect`, `.tunnel`, `.deny` and `.tls_error` record connects, passthrough tunnels, blocked connections and failed TLS handshakes.
+
+Attributes use OpenTelemetry semantic convention names where there is one (`file.path`, `process.command_args`, `url.full`, …) and an `sbrt.` prefix otherwise. To read a trace with the OpenTelemetry Collector, use the `otlpjsonfile` receiver:
+
+```yaml
+receivers:
+  otlpjsonfile:
+    include: [/home/me/.sbrt/trace/*.jsonl]
+```
 
 When a run ends, `sbrt` lists the hosts it blocked and any hosts whose TLS interception failed:
 

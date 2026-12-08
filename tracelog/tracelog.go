@@ -1,7 +1,6 @@
 package tracelog
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,22 +12,14 @@ import (
 	"time"
 	"unicode"
 
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+
 	"github.com/leftmike/sbrt/inner"
+	"github.com/leftmike/sbrt/otlp"
 	"github.com/leftmike/sbrt/policy"
 )
 
 var SandboxLocal = []string{"/proc", "/dev", "/tmp", "/run/sbrt"}
-
-type LockedWriter struct {
-	mu sync.Mutex
-	W  io.Writer
-}
-
-func (l *LockedWriter) Write(b []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.W.Write(b)
-}
 
 type counter struct {
 	mu     sync.Mutex
@@ -64,25 +55,23 @@ func (c *counter) sorted() ([]string, map[string]int) {
 
 type FileLog struct {
 	Policy *policy.Policy
-	Out    io.Writer
+	Out    *otlp.Writer
 	missed counter
-}
-
-type fileRecord struct {
-	Time    time.Time `json:"time"`
-	Type    string    `json:"type"`
-	Pid     uint32    `json:"pid"`
-	Syscall string    `json:"syscall,omitempty"`
-	Class   string    `json:"class"`
-	Path    string    `json:"path"`
 }
 
 func (l *FileLog) add(now time.Time, r inner.Record) {
 	class := l.Policy.Classify(r.Path, SandboxLocal)
-	writeRecord(l.Out, fileRecord{Time: now, Type: "file", Pid: r.Pid, Syscall: r.Syscall, Class: class, Path: r.Path})
+	sev := otlp.Info
 	if class == policy.ClassDeny || class == policy.ClassOutside {
+		sev = otlp.Warn
 		l.missed.add(r.Path)
 	}
+	attrs := []*commonpb.KeyValue{otlp.Int("process.pid", int64(r.Pid))}
+	if r.Syscall != "" {
+		attrs = append(attrs, otlp.Str("sbrt.syscall", r.Syscall))
+	}
+	attrs = append(attrs, otlp.Str("sbrt.file.class", class), otlp.Str("file.path", r.Path))
+	l.Out.Emit("sbrt.file", now, sev, strings.TrimSpace(r.Syscall+" "+r.Path), attrs...)
 }
 
 func (l *FileLog) Missed() []string {
@@ -91,73 +80,80 @@ func (l *FileLog) Missed() []string {
 }
 
 type ProcLog struct {
-	Out   io.Writer
+	Out   *otlp.Writer
 	execs counter
 }
 
-type procRecord struct {
-	Time      time.Time `json:"time"`
-	Type      string    `json:"type"`
-	Pid       uint32    `json:"pid"`
-	PPid      uint32    `json:"ppid,omitempty"`
-	Event     string    `json:"event"`
-	Syscall   string    `json:"syscall,omitempty"`
-	Path      string    `json:"path,omitempty"`
-	Argv      []string  `json:"argv,omitempty"`
-	Truncated bool      `json:"truncated,omitempty"`
-	Cwd       string    `json:"cwd,omitempty"`
-	Flags     uint64    `json:"flags,omitempty"`
-	Signal    int       `json:"signal,omitempty"`
-	Target    int32     `json:"target,omitempty"`
-	Status    string    `json:"status,omitempty"`
-}
-
 func (l *ProcLog) add(now time.Time, r inner.Record) {
-	rec := procRecord{Time: now, Type: "proc", Pid: r.Pid, PPid: r.PPid, Event: r.Event}
+	attrs := []*commonpb.KeyValue{otlp.Int("process.pid", int64(r.Pid))}
+	if r.PPid != 0 {
+		attrs = append(attrs, otlp.Int("process.parent_pid", int64(r.PPid)))
+	}
+	if r.Syscall != "" && r.Event != "exit" {
+		attrs = append(attrs, otlp.Str("sbrt.syscall", r.Syscall))
+	}
+	body := r.Event
 	switch r.Event {
 	case "exec":
-		rec.Syscall, rec.Path, rec.Argv, rec.Truncated, rec.Cwd = r.Syscall, r.Path, r.Argv, r.Truncated, r.Cwd
+		attrs = append(attrs, otlp.Str("process.executable.path", r.Path))
+		if r.Argv != nil {
+			attrs = append(attrs, otlp.Strs("process.command_args", r.Argv))
+		}
+		if r.Truncated {
+			attrs = append(attrs, otlp.Bool("sbrt.argv.truncated", true))
+		}
+		if r.Cwd != "" {
+			attrs = append(attrs, otlp.Str("process.working_directory", r.Cwd))
+		}
+		body += " " + r.Path
 		l.execs.add(path.Base(r.Path))
 	case "fork":
-		rec.Syscall, rec.Flags = r.Syscall, r.Flags
+		if r.Flags != 0 {
+			attrs = append(attrs, otlp.Int("sbrt.clone_flags", int64(r.Flags)))
+		}
 	case "signal":
-		rec.Syscall, rec.Signal, rec.Target = r.Syscall, r.Signal, r.Target
+		attrs = append(attrs, otlp.Int("sbrt.signal", int64(r.Signal)), otlp.Int("sbrt.signal.target", int64(r.Target)))
+		body = fmt.Sprintf("signal %d to %d", r.Signal, r.Target)
 	case "exit":
-		rec.Status = r.Status
+		attrs = append(attrs, otlp.Str("sbrt.exit_status", r.Status))
+		body += " " + r.Status
 	default:
 		return
 	}
-	writeRecord(l.Out, rec)
+	l.Out.Emit("sbrt.proc."+r.Event, now, otlp.Info, body, attrs...)
 }
 
 type RunRecord struct {
-	Time     time.Time `json:"time"`
-	Type     string    `json:"type"`
-	Event    string    `json:"event"`
-	Argv     []string  `json:"argv,omitempty"`
-	Cwd      string    `json:"cwd,omitempty"`
-	Config   string    `json:"config,omitempty"`
-	Version  string    `json:"version,omitempty"`
-	ExitCode *int      `json:"exit_code,omitempty"`
-	Error    string    `json:"error,omitempty"`
+	Time     time.Time
+	Event    string
+	Argv     []string
+	Cwd      string
+	Config   string
+	ExitCode *int
+	Error    string
 }
 
-func WriteRun(w io.Writer, r RunRecord) error {
-	r.Type = "run"
-	return writeRecord(w, r)
-}
-
-// writeRecord writes one JSON line in a single Write, so records from
-// concurrent writers sharing a LockedWriter never interleave.
-func writeRecord(w io.Writer, v any) error {
-	var b bytes.Buffer
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return err
+func WriteRun(w *otlp.Writer, r RunRecord) error {
+	var attrs []*commonpb.KeyValue
+	if r.Argv != nil {
+		attrs = append(attrs, otlp.Strs("process.command_args", r.Argv))
 	}
-	_, err := w.Write(b.Bytes())
-	return err
+	if r.Cwd != "" {
+		attrs = append(attrs, otlp.Str("process.working_directory", r.Cwd))
+	}
+	if r.Config != "" {
+		attrs = append(attrs, otlp.Str("sbrt.config", r.Config))
+	}
+	sev, body := otlp.Info, "sbrt "+r.Event
+	if r.ExitCode != nil {
+		attrs = append(attrs, otlp.Int("process.exit.code", int64(*r.ExitCode)))
+		body += fmt.Sprintf(" exit %d", *r.ExitCode)
+	}
+	if r.Error != "" {
+		attrs = append(attrs, otlp.Str("error.message", r.Error))
+		sev, body = otlp.Error, body+": "+r.Error
+	}
+	return w.Emit("sbrt.run."+r.Event, r.Time, sev, body, attrs...)
 }
 
 // logPath quotes paths that could break a summary line or be mistaken for a

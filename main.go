@@ -16,6 +16,7 @@ import (
 
 	"github.com/leftmike/sbrt/config"
 	"github.com/leftmike/sbrt/inner"
+	"github.com/leftmike/sbrt/otlp"
 	"github.com/leftmike/sbrt/policy"
 	"github.com/leftmike/sbrt/proxy"
 	"github.com/leftmike/sbrt/sandbox"
@@ -249,7 +250,7 @@ func (a *app) cmdRun(args []string) (int, error) {
 		}
 	}
 
-	var trace io.Writer
+	var trace *otlp.Writer
 	if tracing {
 		if *traceFile == "" {
 			dir := filepath.Join(config.Dir(a.home), "trace")
@@ -263,9 +264,10 @@ func (a *app) cmdRun(args []string) (int, error) {
 			return 0, err
 		}
 		defer f.Close()
-		trace = &tracelog.LockedWriter{W: f}
+		trace = otlp.NewWriter(f, otlp.Resource(otlp.Str("service.name", "sbrt"), otlp.Str("service.version", version()),
+			otlp.Str("service.instance.id", otlp.InstanceID()), otlp.Int("process.pid", int64(os.Getpid()))))
 		err = tracelog.WriteRun(trace, tracelog.RunRecord{Time: a.clock(), Event: "start",
-			Argv: append([]string{"sbrt"}, args...), Cwd: a.cwd, Config: cfg.File, Version: version()})
+			Argv: append([]string{"sbrt"}, args...), Cwd: a.cwd, Config: cfg.File})
 		if err != nil {
 			return 0, err
 		}

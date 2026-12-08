@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/leftmike/sbrt/config"
+	"github.com/leftmike/sbrt/otlp"
 	"github.com/leftmike/sbrt/policy"
 	"github.com/leftmike/sbrt/sandbox"
 )
@@ -609,21 +609,13 @@ func TestRunInspectWritesTrust(t *testing.T) {
 	}
 }
 
-func traceRecords(t *testing.T, path string) []map[string]any {
+func traceRecords(t *testing.T, path string) []otlp.Event {
 	t.Helper()
-	b, err := os.ReadFile(path)
+	events, err := otlp.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var recs []map[string]any
-	for _, l := range strings.Split(strings.TrimSuffix(string(b), "\n"), "\n") {
-		var r map[string]any
-		if err := json.Unmarshal([]byte(l), &r); err != nil {
-			t.Fatalf("%q: %v", l, err)
-		}
-		recs = append(recs, r)
-	}
-	return recs
+	return events
 }
 
 func TestTraceByDefault(t *testing.T) {
@@ -652,18 +644,24 @@ func TestTraceByDefault(t *testing.T) {
 		t.Errorf("latest -> %q, %v", target, err)
 	}
 	recs := traceRecords(t, path)
-	var types []string
+	var names []string
 	for _, r := range recs {
-		types = append(types, fmt.Sprint(r["type"], "/", r["event"]))
+		names = append(names, r.Name)
 	}
-	if got := strings.Join(types, " "); got != "run/start proc/exec file/<nil> run/end" {
+	if got := strings.Join(names, " "); got != "sbrt.run.start sbrt.proc.exec sbrt.file sbrt.run.end" {
 		t.Errorf("records: %s", got)
 	}
-	if fmt.Sprint(recs[0]["argv"]) != "[sbrt -w . -a example.com:443 -- make x]" || recs[0]["cwd"] != ta.proj {
-		t.Errorf("start: %v", recs[0])
+	start := recs[0].Attrs
+	if fmt.Sprint(start["process.command_args"]) != "[sbrt -w . -a example.com:443 -- make x]" ||
+		start["process.working_directory"] != ta.proj {
+		t.Errorf("start: %v", start)
 	}
-	if recs[3]["exit_code"] != 3.0 {
-		t.Errorf("end: %v", recs[3])
+	if res := recs[0].Resource; res["service.name"] != "sbrt" || res["process.pid"] != int64(os.Getpid()) ||
+		len(fmt.Sprint(res["service.instance.id"])) != 32 {
+		t.Errorf("resource: %v", res)
+	}
+	if recs[3].Attrs["process.exit.code"] != int64(3) {
+		t.Errorf("end: %v", recs[3].Attrs)
 	}
 	if ta.errOut.String() != "" {
 		t.Errorf("summaries without -v: %s", ta.errOut)
@@ -711,7 +709,7 @@ func TestTraceFile(t *testing.T) {
 	if code := ta.main([]string{"--trace-file", "t.jsonl", "-w", ".", "true"}); code != 0 {
 		t.Fatalf("exit %d: %s", code, ta.errOut)
 	}
-	if recs := traceRecords(t, filepath.Join(ta.proj, "t.jsonl")); len(recs) != 2 || recs[0]["event"] != "start" {
+	if recs := traceRecords(t, filepath.Join(ta.proj, "t.jsonl")); len(recs) != 2 || recs[0].Name != "sbrt.run.start" {
 		t.Errorf("records: %v", recs)
 	}
 	if _, err := os.Stat(filepath.Join(ta.home, ".sbrt", "trace")); !os.IsNotExist(err) {

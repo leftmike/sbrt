@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/leftmike/sbrt/otlp"
 )
 
 func TestSandboxLogNet(t *testing.T) {
@@ -61,19 +63,22 @@ node -e "require('https').get('` + url + `/node', r => { r.resume(); console.log
 	if err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("net.log: %v %v", fi, err)
 	}
-	b, _ := os.ReadFile(logPath)
-	var netLines []string
-	for _, l := range strings.Split(string(b), "\n") {
-		if strings.Contains(l, `"type":"net"`) {
-			netLines = append(netLines, l)
+	events, err := otlp.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for _, e := range events {
+		if strings.HasPrefix(e.Name, "sbrt.net.") {
+			lines = append(lines, fmt.Sprintf("%s %v", e.Name, e.Attrs))
 		}
 	}
-	log := strings.Join(netLines, "\n")
+	log := strings.Join(lines, "\n")
 	if strings.Contains(log, "topsecret") || strings.Contains(log, "alsosecret") {
 		t.Errorf("a secret reached net.log:\n%s", log)
 	}
-	for _, want := range []string{`"Authorization":["\u003credacted 16 bytes\u003e"]`, `"text":"{\"prompt\":\"hi\"}"`,
-		`"text":"secure hello /post"`, `"event":"connect"`, `"tls":"TLS 1.3"`} {
+	for _, want := range []string{"http.request.header.authorization:[<redacted 16 bytes>]", `text:{"prompt":"hi"}`,
+		"text:secure hello /post", "sbrt.net.connect ", "tls.protocol.version:1.3"} {
 		if !strings.Contains(log, want) {
 			t.Errorf("missing %s in net.log:\n%s", want, log)
 		}
@@ -85,7 +90,13 @@ node -e "require('https').get('` + url + `/node', r => { r.resume(); console.log
 		t.Errorf("node failed:\n%s", out)
 	}
 	for _, path := range paths {
-		if !strings.Contains(log, `"url":"`+url+path+`","status":200`) {
+		found := false
+		for _, e := range events {
+			if e.Name == "sbrt.net.request" && e.Attrs["url.full"] == url+path && e.Attrs["http.response.status_code"] == int64(200) {
+				found = true
+			}
+		}
+		if !found {
 			t.Errorf("no 200 for %s in net.log:\n%s", path, log)
 		}
 	}
@@ -112,8 +123,15 @@ func TestSandboxLogNetPassthrough(t *testing.T) {
 		!strings.Contains(out, "sbrt: 1 passthrough tunnel to 1 host: 127.0.0.1:"+port) {
 		t.Errorf("exit %d:\n%s", code, out)
 	}
-	b, _ := os.ReadFile(logPath)
-	if !strings.Contains(string(b), `"event":"tunnel"`) || strings.Contains(string(b), `"event":"request"`) {
-		t.Errorf("net.log:\n%s", b)
+	events, err := otlp.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range events {
+		names = append(names, e.Name)
+	}
+	if got := strings.Join(names, " "); !strings.Contains(got, "sbrt.net.tunnel") || strings.Contains(got, "sbrt.net.request") {
+		t.Errorf("net.log: %s", got)
 	}
 }

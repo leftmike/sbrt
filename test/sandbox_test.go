@@ -20,6 +20,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/leftmike/sbrt/otlp"
 )
 
 var sbrtBin string
@@ -586,11 +588,13 @@ func TestSandboxTraceDefault(t *testing.T) {
 	if procs := traceText(t, paths[0], "proc"); !strings.Contains(procs, " exec /usr/bin/sh ") {
 		t.Errorf("proc records:\n%s", procs)
 	}
-	b, _ := os.ReadFile(paths[0])
-	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
-	if !strings.Contains(lines[0], `"type":"run","event":"start"`) ||
-		!strings.Contains(lines[len(lines)-1], `"type":"run","event":"end","exit_code":4`) {
-		t.Errorf("run records: %s ... %s", lines[0], lines[len(lines)-1])
+	events, err := otlp.ReadFile(paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, last := events[0], events[len(events)-1]
+	if first.Name != "sbrt.run.start" || last.Name != "sbrt.run.end" || last.Attrs["process.exit.code"] != int64(4) {
+		t.Errorf("run records: %+v ... %+v", first, last)
 	}
 
 	if out, code := se.sh(t, `cat ~/notes`, "--no-trace"); code != 0 {
@@ -605,54 +609,49 @@ func TestSandboxTraceDefault(t *testing.T) {
 // --log-files and --log-procs logs used, so assertions can match text.
 func traceText(t *testing.T, path, typ string) string {
 	t.Helper()
-	b, err := os.ReadFile(path)
+	events, err := otlp.ReadFile(path)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("malformed trace: %v", err)
 	}
 	var out strings.Builder
-	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
-		var r struct {
-			Type, Syscall, Class, Path, Event, Cwd, Status string
-			Pid, PPid, Flags                               uint64
-			Signal, Target                                 int
-			Argv                                           []string
-			Truncated                                      bool
-		}
-		if err := json.Unmarshal([]byte(l), &r); err != nil {
-			t.Fatalf("malformed trace line %q: %v", l, err)
-		}
-		if r.Type != typ {
-			continue
-		}
-		switch typ {
-		case "file":
-			fmt.Fprintf(&out, "T %d %s %s %s\n", r.Pid, r.Syscall, r.Class, r.Path)
-		case "proc":
+	for _, e := range events {
+		a := e.Attrs
+		str := func(k string) string { v, _ := a[k].(string); return v }
+		num := func(k string) int64 { v, _ := a[k].(int64); return v }
+		switch {
+		case typ == "file" && e.Name == "sbrt.file":
+			fmt.Fprintf(&out, "T %d %s %s %s\n", num("process.pid"), str("sbrt.syscall"), str("sbrt.file.class"), str("file.path"))
+		case typ == "proc" && strings.HasPrefix(e.Name, "sbrt.proc."):
+			event := strings.TrimPrefix(e.Name, "sbrt.proc.")
 			var details string
-			switch r.Event {
+			switch event {
 			case "exec":
-				var argv strings.Builder
-				enc := json.NewEncoder(&argv)
-				enc.SetEscapeHTML(false)
-				if r.Argv == nil {
-					r.Argv = []string{}
+				argv := []string{}
+				if vs, ok := a["process.command_args"].([]any); ok {
+					for _, v := range vs {
+						argv = append(argv, v.(string))
+					}
 				}
-				enc.Encode(r.Argv)
-				details = fmt.Sprintf("%s %s cwd=%s", r.Path, strings.TrimSpace(argv.String()), r.Cwd)
-				if r.Truncated {
+				var b strings.Builder
+				enc := json.NewEncoder(&b)
+				enc.SetEscapeHTML(false)
+				enc.Encode(argv)
+				details = fmt.Sprintf("%s %s cwd=%s", str("process.executable.path"), strings.TrimSpace(b.String()),
+					str("process.working_directory"))
+				if a["sbrt.argv.truncated"] == true {
 					details += " truncated"
 				}
 			case "fork":
-				details = r.Syscall
-				if r.Flags != 0 {
-					details += fmt.Sprintf(" flags=%#x", r.Flags)
+				details = str("sbrt.syscall")
+				if f := num("sbrt.clone_flags"); f != 0 {
+					details += fmt.Sprintf(" flags=%#x", uint64(f))
 				}
 			case "signal":
-				details = fmt.Sprintf("%s sig=%d target=%d", r.Syscall, r.Signal, r.Target)
+				details = fmt.Sprintf("%s sig=%d target=%d", str("sbrt.syscall"), num("sbrt.signal"), num("sbrt.signal.target"))
 			case "exit":
-				details = r.Status
+				details = str("sbrt.exit_status")
 			}
-			fmt.Fprintf(&out, "T %d %d %s %s\n", r.Pid, r.PPid, r.Event, details)
+			fmt.Fprintf(&out, "T %d %d %s %s\n", num("process.pid"), num("process.parent_pid"), event, details)
 		}
 	}
 	return out.String()

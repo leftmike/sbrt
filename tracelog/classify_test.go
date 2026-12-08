@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/leftmike/sbrt/inner"
+	"github.com/leftmike/sbrt/otlp"
 	"github.com/leftmike/sbrt/policy"
 )
 
@@ -25,17 +26,16 @@ func records(t *testing.T, recs ...inner.Record) string {
 
 func decodeLines(t *testing.T, out string, n int) []map[string]any {
 	t.Helper()
-	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
-	if len(lines) != n {
-		t.Fatalf("each record must be exactly one line, got %d:\n%s", len(lines), out)
+	if lines := strings.Count(out, "\n"); lines != n {
+		t.Fatalf("each record must be exactly one line, got %d:\n%s", lines, out)
+	}
+	events, err := otlp.Read(strings.NewReader(out))
+	if err != nil || len(events) != n {
+		t.Fatalf("%d events, %v:\n%s", len(events), err, out)
 	}
 	var recs []map[string]any
-	for _, l := range lines {
-		var r map[string]any
-		if err := json.Unmarshal([]byte(l), &r); err != nil {
-			t.Fatalf("%q: %v", l, err)
-		}
-		recs = append(recs, r)
+	for _, e := range events {
+		recs = append(recs, e.Attrs)
 	}
 	return recs
 }
@@ -43,14 +43,14 @@ func decodeLines(t *testing.T, out string, n int) []map[string]any {
 func TestFileLogCannotBeForged(t *testing.T) {
 	forged := "/home/u/proj/x\n{\"type\":\"file\",\"class\":\"read\",\"path\":\"/harmless\"}"
 	var out strings.Builder
-	fl := &FileLog{Policy: &policy.Policy{Rules: []policy.Rule{{Path: "/home/u/proj", Access: policy.Write}}}, Out: &out}
+	fl := &FileLog{Policy: &policy.Policy{Rules: []policy.Rule{{Path: "/home/u/proj", Access: policy.Write}}}, Out: otlp.NewWriter(&out, nil)}
 	Consume(strings.NewReader(records(t,
 		inner.Record{Kind: inner.KindFile, Pid: 7, Syscall: "openat", Path: forged},
 		inner.Record{Kind: inner.KindFile, Pid: 7, Syscall: "openat", Path: "/home/u/proj/<a&b>"},
 	)), fl, nil, fixed)
 
 	recs := decodeLines(t, out.String(), 2)
-	if recs[0]["path"] != forged || recs[0]["class"] != "write" {
+	if recs[0]["file.path"] != forged || recs[0]["sbrt.file.class"] != "write" {
 		t.Errorf("forged path: %v", recs[0])
 	}
 	if !strings.Contains(out.String(), `"/home/u/proj/<a&b>"`) {
@@ -60,7 +60,7 @@ func TestFileLogCannotBeForged(t *testing.T) {
 
 func TestProcLogCannotBeForged(t *testing.T) {
 	var out strings.Builder
-	pl := &ProcLog{Out: &out}
+	pl := &ProcLog{Out: otlp.NewWriter(&out, nil)}
 	path := "/tmp/evil\r\n{\"type\":\"proc\"}"
 	Consume(strings.NewReader(records(t, inner.Record{
 		Kind: inner.KindProc, Pid: 3, PPid: 1, Syscall: "execve", Event: "exec",
@@ -70,7 +70,7 @@ func TestProcLogCannotBeForged(t *testing.T) {
 		t.Fatalf("raw carriage return in log: %q", out.String())
 	}
 	r := decodeLines(t, out.String(), 1)[0]
-	if r["path"] != path || r["cwd"] != "/w\nx" {
+	if r["process.executable.path"] != path || r["process.working_directory"] != "/w\nx" {
 		t.Errorf("record: %v", r)
 	}
 }
@@ -133,7 +133,7 @@ func TestMissedCountsAndOrder(t *testing.T) {
 	add("/etc/c", 1)
 
 	var out strings.Builder
-	fl := &FileLog{Policy: p, Out: &out}
+	fl := &FileLog{Policy: p, Out: otlp.NewWriter(&out, nil)}
 	Consume(strings.NewReader(records(t, recs...)), fl, nil, fixed)
 
 	want := []string{"/home/u/.ssh/id", "/etc/a", "/etc/b", "/etc/c"}
@@ -155,7 +155,7 @@ func TestSummariesQuoteControlCharacters(t *testing.T) {
 		t.Errorf("files summary: %q", s)
 	}
 	var out strings.Builder
-	pl := &ProcLog{Out: &out}
+	pl := &ProcLog{Out: otlp.NewWriter(&out, nil)}
 	Consume(strings.NewReader(records(t, inner.Record{
 		Kind: inner.KindProc, Pid: 3, PPid: 1, Event: "exec", Path: "/tmp/\x1b[2Jtool",
 	})), nil, pl, fixed)

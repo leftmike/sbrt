@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/leftmike/sbrt/otlp"
 )
 
 func TestRedactHeaders(t *testing.T) {
@@ -116,7 +118,7 @@ func TestCaptureBody(t *testing.T) {
 }
 
 func TestNetLogSummary(t *testing.T) {
-	l := &NetLog{Out: io.Discard}
+	l := &NetLog{Out: otlp.NewWriter(io.Discard, nil)}
 	if s := l.Summary(2); len(s) != 0 || l.Failures(2) != "" {
 		t.Errorf("empty: %q %q", s, l.Failures(2))
 	}

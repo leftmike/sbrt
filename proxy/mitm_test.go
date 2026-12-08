@@ -5,17 +5,19 @@ import (
 	"bytes"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/leftmike/sbrt/otlp"
 )
 
 type syncBuffer struct {
@@ -33,18 +35,79 @@ func (s *syncBuffer) records(t *testing.T) []netRecord {
 	t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var recs []netRecord
-	for _, line := range strings.Split(strings.TrimSpace(s.b.String()), "\n") {
-		if line == "" {
-			continue
-		}
-		var r netRecord
-		if err := json.Unmarshal([]byte(line), &r); err != nil {
-			t.Fatalf("%q: %v", line, err)
-		}
-		recs = append(recs, r)
+	events, err := otlp.Read(bytes.NewReader(s.b.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recs := make([]netRecord, len(events))
+	for i, e := range events {
+		recs[i] = fromEvent(e)
 	}
 	return recs
+}
+
+func joinHostPort(a map[string]any, host, port string) string {
+	h, _ := a[host].(string)
+	if p, ok := a[port].(int64); ok {
+		return net.JoinHostPort(h, strconv.FormatInt(p, 10))
+	}
+	return h
+}
+
+func fromBody(v any) *body {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	b := &body{}
+	b.Size, _ = m["size"].(int64)
+	b.Text, _ = m["text"].(string)
+	b.Base64, _ = m["base64"].(string)
+	b.Encoding, _ = m["encoding"].(string)
+	b.Truncated, _ = m["truncated"].(bool)
+	return b
+}
+
+func fromEvent(e otlp.Event) netRecord {
+	a := e.Attrs
+	str := func(k string) string { v, _ := a[k].(string); return v }
+	num := func(k string) int64 { v, _ := a[k].(int64); return v }
+	r := netRecord{Time: e.Time, Event: strings.TrimPrefix(e.Name, "sbrt.net."), Conn: uint64(num("sbrt.conn")),
+		Target: joinHostPort(a, "server.address", "server.port"), ALPN: str("tls.next_protocol"),
+		Method: str("http.request.method"), URL: str("url.full"), Status: int(num("http.response.status_code")),
+		ReqBody: fromBody(a["sbrt.http.request.body"]), RespBody: fromBody(a["sbrt.http.response.body"]),
+		Sent: num("sbrt.bytes_sent"), Received: num("sbrt.bytes_received"), Error: str("error.message"),
+		Millis: num("sbrt.duration_ms")}
+	if _, ok := a["network.peer.address"]; ok {
+		r.Addr = joinHostPort(a, "network.peer.address", "network.peer.port")
+	}
+	if v := str("tls.protocol.version"); v != "" && str("tls.protocol.name") == "tls" {
+		r.TLS = "TLS " + v
+	} else {
+		r.TLS = v
+	}
+	if v := str("network.protocol.version"); v != "" {
+		r.Proto = "HTTP/" + v
+	}
+	for k, v := range a {
+		vs, _ := v.([]any)
+		var hdr *http.Header
+		var name string
+		if n, ok := strings.CutPrefix(k, "http.request.header."); ok {
+			hdr, name = &r.ReqHeaders, n
+		} else if n, ok := strings.CutPrefix(k, "http.response.header."); ok {
+			hdr, name = &r.RespHeaders, n
+		} else {
+			continue
+		}
+		if *hdr == nil {
+			*hdr = http.Header{}
+		}
+		for _, x := range vs {
+			hdr.Add(name, x.(string))
+		}
+	}
+	return r
 }
 
 type mitmEnv struct {
@@ -77,7 +140,7 @@ func newMITM(t *testing.T, h http.Handler) *mitmEnv {
 		Resolver: (&fakeDNS{records: map[string][]string{"example.com": {"127.0.0.1"}}}).resolve,
 		CA:       ca,
 		Roots:    roots,
-		NetLog:   &NetLog{Out: log, BodyLimit: DefaultBodyLimit},
+		NetLog:   &NetLog{Out: otlp.NewWriter(log, nil), BodyLimit: DefaultBodyLimit},
 	}
 	trust := x509.NewCertPool()
 	trust.AddCert(ca.Cert)
@@ -333,7 +396,7 @@ func TestPlainHTTPLogged(t *testing.T) {
 	p := &Proxy{
 		Allow:    patterns(t, "app.test", "127.0.0.1"),
 		Resolver: (&fakeDNS{records: map[string][]string{"app.test": {"127.0.0.1"}}}).resolve,
-		NetLog:   &NetLog{Out: log, BodyLimit: DefaultBodyLimit},
+		NetLog:   &NetLog{Out: otlp.NewWriter(log, nil), BodyLimit: DefaultBodyLimit},
 	}
 	pu, _ := url.Parse("http://" + startProxy(t, p))
 	c := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}

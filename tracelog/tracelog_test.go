@@ -1,16 +1,42 @@
 package tracelog
 
 import (
-	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/leftmike/sbrt/otlp"
 	"github.com/leftmike/sbrt/policy"
 )
 
 var fixed = func() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 6e6, time.UTC) }
+
+func render(t *testing.T, out string) string {
+	t.Helper()
+	events, err := otlp.Read(strings.NewReader(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, e := range events {
+		if !e.Time.Equal(fixed()) {
+			t.Errorf("time: %v", e.Time)
+		}
+		keys := make([]string, 0, len(e.Attrs))
+		for k := range e.Attrs {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		b.WriteString(e.Name)
+		for _, k := range keys {
+			fmt.Fprintf(&b, " %s=%q", k, fmt.Sprint(e.Attrs[k]))
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}
 
 func TestFileLog(t *testing.T) {
 	p := &policy.Policy{
@@ -32,21 +58,20 @@ func TestFileLog(t *testing.T) {
 		`{"kind":"file","pid":5,"syscall":"openat","path":"/never"}`,
 	}, "\n")
 	var out strings.Builder
-	fl := &FileLog{Policy: p, Out: &out}
+	fl := &FileLog{Policy: p, Out: otlp.NewWriter(&out, nil)}
 	Consume(strings.NewReader(in), fl, nil, fixed)
 
 	want := strings.Join([]string{
-		`{%[1]s,"type":"file","pid":2,"syscall":"openat","class":"write","path":"/home/u/proj/a.go"}`,
-		`{%[1]s,"type":"file","pid":2,"syscall":"newfstatat","class":"deny","path":"/home/u/.ssh/id"}`,
-		`{%[1]s,"type":"file","pid":3,"syscall":"openat","class":"outside","path":"/etc/shadow"}`,
-		`{%[1]s,"type":"file","pid":3,"syscall":"openat","class":"outside","path":"/etc/shadow"}`,
-		`{%[1]s,"type":"file","pid":3,"syscall":"execve","class":"sandbox","path":"/proc/self/exe"}`,
-		`{%[1]s,"type":"file","pid":4,"syscall":"openat","class":"read","path":"/home/u/a b"}`,
+		`sbrt.file file.path="/home/u/proj/a.go" process.pid="2" sbrt.file.class="write" sbrt.syscall="openat"`,
+		`sbrt.file file.path="/home/u/.ssh/id" process.pid="2" sbrt.file.class="deny" sbrt.syscall="newfstatat"`,
+		`sbrt.file file.path="/etc/shadow" process.pid="3" sbrt.file.class="outside" sbrt.syscall="openat"`,
+		`sbrt.file file.path="/etc/shadow" process.pid="3" sbrt.file.class="outside" sbrt.syscall="openat"`,
+		`sbrt.file file.path="/proc/self/exe" process.pid="3" sbrt.file.class="sandbox" sbrt.syscall="execve"`,
+		`sbrt.file file.path="/home/u/a b" process.pid="4" sbrt.file.class="read" sbrt.syscall="openat"`,
 		"",
 	}, "\n")
-	want = fmt.Sprintf(want, `"time":"2026-01-02T03:04:05.006Z"`)
-	if out.String() != want {
-		t.Errorf("log:\n%s\nwant:\n%s", out.String(), want)
+	if got := render(t, out.String()); got != want {
+		t.Errorf("log:\n%s\nwant:\n%s", got, want)
 	}
 	missed := fl.Missed()
 	if len(missed) != 2 || missed[0] != "/etc/shadow" || missed[1] != "/home/u/.ssh/id" {
@@ -66,22 +91,21 @@ func TestProcLog(t *testing.T) {
 		`{"kind":"proc","pid":9,"ppid":1,"event":"exit","status":"status=0"}`,
 	}, "\n")
 	var out strings.Builder
-	pl := &ProcLog{Out: &out}
+	pl := &ProcLog{Out: otlp.NewWriter(&out, nil)}
 	Consume(strings.NewReader(in), nil, pl, fixed)
 
 	want := strings.Join([]string{
-		`{%[1]s,"type":"proc","pid":9,"ppid":1,"event":"exec","syscall":"execve","path":"/usr/bin/sh","argv":["sh","-c","ls; true"],"cwd":"/p"}`,
-		`{%[1]s,"type":"proc","pid":9,"ppid":1,"event":"fork","syscall":"clone","flags":17}`,
-		`{%[1]s,"type":"proc","pid":10,"ppid":9,"event":"exec","syscall":"execve","path":"/usr/bin/ls","argv":["ls"],"truncated":true,"cwd":"/p"}`,
-		`{%[1]s,"type":"proc","pid":11,"ppid":9,"event":"exec","syscall":"execve","path":"/usr/bin/ls","cwd":"/p"}`,
-		`{%[1]s,"type":"proc","pid":9,"ppid":1,"event":"signal","syscall":"kill","signal":15,"target":10}`,
-		`{%[1]s,"type":"proc","pid":10,"ppid":9,"event":"exit","status":"signal=15"}`,
-		`{%[1]s,"type":"proc","pid":9,"ppid":1,"event":"exit","status":"status=0"}`,
+		`sbrt.proc.exec process.command_args="[sh -c ls; true]" process.executable.path="/usr/bin/sh" process.parent_pid="1" process.pid="9" process.working_directory="/p" sbrt.syscall="execve"`,
+		`sbrt.proc.fork process.parent_pid="1" process.pid="9" sbrt.clone_flags="17" sbrt.syscall="clone"`,
+		`sbrt.proc.exec process.command_args="[ls]" process.executable.path="/usr/bin/ls" process.parent_pid="9" process.pid="10" process.working_directory="/p" sbrt.argv.truncated="true" sbrt.syscall="execve"`,
+		`sbrt.proc.exec process.executable.path="/usr/bin/ls" process.parent_pid="9" process.pid="11" process.working_directory="/p" sbrt.syscall="execve"`,
+		`sbrt.proc.signal process.parent_pid="1" process.pid="9" sbrt.signal="15" sbrt.signal.target="10" sbrt.syscall="kill"`,
+		`sbrt.proc.exit process.parent_pid="9" process.pid="10" sbrt.exit_status="signal=15"`,
+		`sbrt.proc.exit process.parent_pid="1" process.pid="9" sbrt.exit_status="status=0"`,
 		``,
 	}, "\n")
-	want = fmt.Sprintf(want, `"time":"2026-01-02T03:04:05.006Z"`)
-	if out.String() != want {
-		t.Errorf("log:\n%s\nwant:\n%s", out.String(), want)
+	if got := render(t, out.String()); got != want {
+		t.Errorf("log:\n%s\nwant:\n%s", got, want)
 	}
 	if s := pl.Summary(5); s != "sbrt: ran 3 processes: ls ×2, sh ×1" {
 		t.Errorf("summary: %q", s)
@@ -111,25 +135,23 @@ func TestSharedTrace(t *testing.T) {
 		`{"kind":"file","pid":2,"syscall":"openat","path":"/p/a"}`,
 	}, "\n")
 	var out strings.Builder
-	w := &LockedWriter{W: &out}
+	w := otlp.NewWriter(&out, nil)
 	code := 3
 	WriteRun(w, RunRecord{Time: fixed(), Event: "start", Argv: []string{"sbrt", "x"}})
 	Consume(strings.NewReader(in), &FileLog{Policy: p, Out: w}, &ProcLog{Out: w}, fixed)
 	WriteRun(w, RunRecord{Time: fixed(), Event: "end", ExitCode: &code})
 
-	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
-	var types []string
-	for _, l := range lines {
-		var r struct{ Type, Event string }
-		if err := json.Unmarshal([]byte(l), &r); err != nil {
-			t.Fatalf("%q: %v", l, err)
-		}
-		types = append(types, r.Type+"/"+r.Event)
+	want := strings.Join([]string{
+		`sbrt.run.start process.command_args="[sbrt x]"`,
+		`sbrt.proc.exec process.executable.path="/bin/x\nforged" process.parent_pid="1" process.pid="2" sbrt.syscall="execve"`,
+		`sbrt.file file.path="/p/a" process.pid="2" sbrt.file.class="write" sbrt.syscall="openat"`,
+		`sbrt.run.end process.exit.code="3"`,
+		``,
+	}, "\n")
+	if strings.Count(out.String(), "\n") != 4 {
+		t.Errorf("not one line per record:\n%s", out.String())
 	}
-	if got := strings.Join(types, " "); got != "run/start proc/exec file/ run/end" {
-		t.Errorf("records: %s\n%s", got, out.String())
-	}
-	if !strings.Contains(lines[3], `"exit_code":3`) {
-		t.Errorf("end: %s", lines[3])
+	if got := render(t, out.String()); got != want {
+		t.Errorf("records:\n%s\nwant:\n%s", got, want)
 	}
 }

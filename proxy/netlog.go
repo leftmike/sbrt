@@ -4,22 +4,27 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+
+	"github.com/leftmike/sbrt/otlp"
 )
 
 const DefaultBodyLimit = 128 << 10
 
 type NetLog struct {
-	Out       io.Writer
+	Out       *otlp.Writer
 	BodyLimit int
 
 	mu       sync.Mutex
@@ -29,47 +34,40 @@ type NetLog struct {
 }
 
 type netRecord struct {
-	Time        time.Time   `json:"time"`
-	Type        string      `json:"type"`
-	Conn        uint64      `json:"conn"`
-	Event       string      `json:"event"`
-	Target      string      `json:"target"`
-	Addr        string      `json:"addr,omitempty"`
-	TLS         string      `json:"tls,omitempty"`
-	ALPN        string      `json:"alpn,omitempty"`
-	Proto       string      `json:"proto,omitempty"`
-	Method      string      `json:"method,omitempty"`
-	URL         string      `json:"url,omitempty"`
-	Status      int         `json:"status,omitempty"`
-	ReqHeaders  http.Header `json:"req_headers,omitempty"`
-	RespHeaders http.Header `json:"resp_headers,omitempty"`
-	ReqBody     *body       `json:"req_body,omitempty"`
-	RespBody    *body       `json:"resp_body,omitempty"`
-	Sent        int64       `json:"sent,omitempty"`
-	Received    int64       `json:"received,omitempty"`
-	Error       string      `json:"error,omitempty"`
-	Millis      int64       `json:"ms,omitempty"`
+	Time        time.Time
+	Conn        uint64
+	Event       string
+	Target      string
+	Addr        string
+	TLS         string
+	ALPN        string
+	Proto       string
+	Method      string
+	URL         string
+	Status      int
+	ReqHeaders  http.Header
+	RespHeaders http.Header
+	ReqBody     *body
+	RespBody    *body
+	Sent        int64
+	Received    int64
+	Error       string
+	Millis      int64
 }
 
 type body struct {
-	Size      int64  `json:"size"`
-	Text      string `json:"text,omitempty"`
-	Base64    string `json:"base64,omitempty"`
-	Encoding  string `json:"encoding,omitempty"`
-	Truncated bool   `json:"truncated,omitempty"`
+	Size      int64
+	Text      string
+	Base64    string
+	Encoding  string
+	Truncated bool
 }
 
 func (l *NetLog) write(r netRecord) {
 	if l == nil || l.Out == nil {
 		return
 	}
-	r.Type = "net"
-	b, err := json.Marshal(r)
-	if err != nil {
-		return
-	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	switch r.Event {
 	case "request":
 		if l.requests == nil {
@@ -87,7 +85,111 @@ func (l *NetLog) write(r netRecord) {
 		}
 		l.failures[strings.TrimSuffix(r.Target, ":443")] = r.Error
 	}
-	l.Out.Write(append(b, '\n'))
+	l.mu.Unlock()
+	sev, body, attrs := r.otlp()
+	l.Out.Emit("sbrt.net."+r.Event, r.Time, sev, body, attrs...)
+}
+
+func hostPort(host, port string, hp string) []*commonpb.KeyValue {
+	h, p, err := net.SplitHostPort(hp)
+	if err != nil {
+		return []*commonpb.KeyValue{otlp.Str(host, hp)}
+	}
+	n, err := strconv.Atoi(p)
+	if err != nil {
+		return []*commonpb.KeyValue{otlp.Str(host, hp)}
+	}
+	return []*commonpb.KeyValue{otlp.Str(host, h), otlp.Int(port, int64(n))}
+}
+
+func headerAttrs(prefix string, h http.Header) []*commonpb.KeyValue {
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	attrs := make([]*commonpb.KeyValue, len(keys))
+	for i, k := range keys {
+		attrs[i] = otlp.Strs(prefix+strings.ToLower(k), h[k])
+	}
+	return attrs
+}
+
+func (b *body) attr(key string) *commonpb.KeyValue {
+	kvs := []*commonpb.KeyValue{otlp.Int("size", b.Size)}
+	if b.Text != "" {
+		kvs = append(kvs, otlp.Str("text", b.Text))
+	}
+	if b.Base64 != "" {
+		kvs = append(kvs, otlp.Str("base64", b.Base64))
+	}
+	if b.Encoding != "" {
+		kvs = append(kvs, otlp.Str("encoding", b.Encoding))
+	}
+	if b.Truncated {
+		kvs = append(kvs, otlp.Bool("truncated", true))
+	}
+	return otlp.KVs(key, kvs...)
+}
+
+func (r *netRecord) otlp() (otlp.Severity, string, []*commonpb.KeyValue) {
+	attrs := []*commonpb.KeyValue{otlp.Int("sbrt.conn", int64(r.Conn))}
+	attrs = append(attrs, hostPort("server.address", "server.port", r.Target)...)
+	if r.Addr != "" {
+		attrs = append(attrs, hostPort("network.peer.address", "network.peer.port", r.Addr)...)
+	}
+	if v, ok := strings.CutPrefix(r.TLS, "TLS "); ok {
+		attrs = append(attrs, otlp.Str("tls.protocol.name", "tls"), otlp.Str("tls.protocol.version", v))
+	} else if r.TLS != "" {
+		attrs = append(attrs, otlp.Str("tls.protocol.version", r.TLS))
+	}
+	if r.ALPN != "" {
+		attrs = append(attrs, otlp.Str("tls.next_protocol", r.ALPN))
+	}
+	if v, ok := strings.CutPrefix(r.Proto, "HTTP/"); ok {
+		attrs = append(attrs, otlp.Str("network.protocol.name", "http"), otlp.Str("network.protocol.version", v))
+	} else if r.Proto != "" {
+		attrs = append(attrs, otlp.Str("network.protocol.name", r.Proto))
+	}
+	if r.Method != "" {
+		attrs = append(attrs, otlp.Str("http.request.method", r.Method))
+	}
+	if r.URL != "" {
+		attrs = append(attrs, otlp.Str("url.full", r.URL))
+	}
+	if r.Status != 0 {
+		attrs = append(attrs, otlp.Int("http.response.status_code", int64(r.Status)))
+	}
+	attrs = append(attrs, headerAttrs("http.request.header.", r.ReqHeaders)...)
+	attrs = append(attrs, headerAttrs("http.response.header.", r.RespHeaders)...)
+	if r.ReqBody != nil {
+		attrs = append(attrs, r.ReqBody.attr("sbrt.http.request.body"))
+	}
+	if r.RespBody != nil {
+		attrs = append(attrs, r.RespBody.attr("sbrt.http.response.body"))
+	}
+	if r.Sent != 0 {
+		attrs = append(attrs, otlp.Int("sbrt.bytes_sent", r.Sent))
+	}
+	if r.Received != 0 {
+		attrs = append(attrs, otlp.Int("sbrt.bytes_received", r.Received))
+	}
+	if r.Millis != 0 {
+		attrs = append(attrs, otlp.Int("sbrt.duration_ms", r.Millis))
+	}
+	sev := otlp.Info
+	if r.Error != "" {
+		attrs = append(attrs, otlp.Str("error.message", r.Error))
+		sev = otlp.Warn
+	}
+	body := r.Event + " " + r.Target
+	if r.Event == "request" {
+		body = fmt.Sprintf("%s %s %d", r.Method, r.URL, r.Status)
+	}
+	if r.Error != "" {
+		body += ": " + r.Error
+	}
+	return sev, body, attrs
 }
 
 func (l *NetLog) Summary(limit int) []string {
