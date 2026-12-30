@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/leftmike/sbrt/config"
-	"github.com/leftmike/sbrt/otlp"
+	"github.com/leftmike/sbrt/jsonlog"
 	"github.com/leftmike/sbrt/policy"
 	"github.com/leftmike/sbrt/sandbox"
 )
@@ -609,9 +609,9 @@ func TestRunInspectWritesTrust(t *testing.T) {
 	}
 }
 
-func traceRecords(t *testing.T, path string) []otlp.Event {
+func traceRecords(t *testing.T, path string) []jsonlog.Event {
 	t.Helper()
-	events, err := otlp.ReadFile(path)
+	events, err := jsonlog.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -656,9 +656,9 @@ func TestTraceByDefault(t *testing.T) {
 		start["process.working_directory"] != ta.proj {
 		t.Errorf("start: %v", start)
 	}
-	if res := recs[0].Resource; res["service.name"] != "sbrt" || res["process.pid"] != int64(os.Getpid()) ||
-		len(fmt.Sprint(res["service.instance.id"])) != 32 {
-		t.Errorf("resource: %v", res)
+	if start["sbrt.trace.version"] != int64(jsonlog.Version) || start["service.name"] != "sbrt" ||
+		start["sbrt.host_pid"] != int64(os.Getpid()) || len(fmt.Sprint(start["service.instance.id"])) != 32 {
+		t.Errorf("run details: %v", start)
 	}
 	if recs[3].Attrs["process.exit.code"] != int64(3) {
 		t.Errorf("end: %v", recs[3].Attrs)

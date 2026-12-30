@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/leftmike/sbrt/otlp"
+	"github.com/leftmike/sbrt/jsonlog"
 )
 
 type syncBuffer struct {
@@ -35,7 +35,7 @@ func (s *syncBuffer) records(t *testing.T) []netRecord {
 	t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	events, err := otlp.Read(bytes.NewReader(s.b.Bytes()))
+	events, err := jsonlog.Read(bytes.NewReader(s.b.Bytes()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func fromBody(v any) *body {
 	return b
 }
 
-func fromEvent(e otlp.Event) netRecord {
+func fromEvent(e jsonlog.Event) netRecord {
 	a := e.Attrs
 	str := func(k string) string { v, _ := a[k].(string); return v }
 	num := func(k string) int64 { v, _ := a[k].(int64); return v }
@@ -140,7 +140,7 @@ func newMITM(t *testing.T, h http.Handler) *mitmEnv {
 		Resolver: (&fakeDNS{records: map[string][]string{"example.com": {"127.0.0.1"}}}).resolve,
 		CA:       ca,
 		Roots:    roots,
-		NetLog:   &NetLog{Out: otlp.NewWriter(log, nil), BodyLimit: DefaultBodyLimit},
+		NetLog:   &NetLog{Out: jsonlog.NewWriter(log), BodyLimit: DefaultBodyLimit},
 	}
 	trust := x509.NewCertPool()
 	trust.AddCert(ca.Cert)
@@ -396,7 +396,7 @@ func TestPlainHTTPLogged(t *testing.T) {
 	p := &Proxy{
 		Allow:    patterns(t, "app.test", "127.0.0.1"),
 		Resolver: (&fakeDNS{records: map[string][]string{"app.test": {"127.0.0.1"}}}).resolve,
-		NetLog:   &NetLog{Out: otlp.NewWriter(log, nil), BodyLimit: DefaultBodyLimit},
+		NetLog:   &NetLog{Out: jsonlog.NewWriter(log), BodyLimit: DefaultBodyLimit},
 	}
 	pu, _ := url.Parse("http://" + startProxy(t, p))
 	c := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}

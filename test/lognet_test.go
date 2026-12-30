@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/leftmike/sbrt/otlp"
+	"github.com/leftmike/sbrt/jsonlog"
 )
 
 func TestSandboxLogNet(t *testing.T) {
@@ -63,7 +63,7 @@ node -e "require('https').get('` + url + `/node', r => { r.resume(); console.log
 	if err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("net.log: %v %v", fi, err)
 	}
-	events, err := otlp.ReadFile(logPath)
+	events, err := jsonlog.ReadFile(logPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestSandboxLogNetPassthrough(t *testing.T) {
 		!strings.Contains(out, "sbrt: 1 passthrough tunnel to 1 host: 127.0.0.1:"+port) {
 		t.Errorf("exit %d:\n%s", code, out)
 	}
-	events, err := otlp.ReadFile(logPath)
+	events, err := jsonlog.ReadFile(logPath)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/leftmike/sbrt/otlp"
+	"github.com/leftmike/sbrt/jsonlog"
 	"github.com/leftmike/sbrt/policy"
 )
 
@@ -15,7 +15,7 @@ var fixed = func() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 6e6, time.U
 
 func render(t *testing.T, out string) string {
 	t.Helper()
-	events, err := otlp.Read(strings.NewReader(out))
+	events, err := jsonlog.Read(strings.NewReader(out))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestFileLog(t *testing.T) {
 		`{"kind":"file","pid":5,"syscall":"openat","path":"/never"}`,
 	}, "\n")
 	var out strings.Builder
-	fl := &FileLog{Policy: p, Out: otlp.NewWriter(&out, nil)}
+	fl := &FileLog{Policy: p, Out: jsonlog.NewWriter(&out)}
 	Consume(strings.NewReader(in), fl, nil, fixed)
 
 	want := strings.Join([]string{
@@ -91,7 +91,7 @@ func TestProcLog(t *testing.T) {
 		`{"kind":"proc","pid":9,"ppid":1,"event":"exit","status":"status=0"}`,
 	}, "\n")
 	var out strings.Builder
-	pl := &ProcLog{Out: otlp.NewWriter(&out, nil)}
+	pl := &ProcLog{Out: jsonlog.NewWriter(&out)}
 	Consume(strings.NewReader(in), nil, pl, fixed)
 
 	want := strings.Join([]string{
@@ -135,7 +135,7 @@ func TestSharedTrace(t *testing.T) {
 		`{"kind":"file","pid":2,"syscall":"openat","path":"/p/a"}`,
 	}, "\n")
 	var out strings.Builder
-	w := otlp.NewWriter(&out, nil)
+	w := jsonlog.NewWriter(&out)
 	code := 3
 	WriteRun(w, RunRecord{Time: fixed(), Event: "start", Argv: []string{"sbrt", "x"}})
 	Consume(strings.NewReader(in), &FileLog{Policy: p, Out: w}, &ProcLog{Out: w}, fixed)

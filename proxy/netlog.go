@@ -16,15 +16,13 @@ import (
 	"time"
 	"unicode/utf8"
 
-	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
-
-	"github.com/leftmike/sbrt/otlp"
+	"github.com/leftmike/sbrt/jsonlog"
 )
 
 const DefaultBodyLimit = 128 << 10
 
 type NetLog struct {
-	Out       *otlp.Writer
+	Out       *jsonlog.Writer
 	BodyLimit int
 
 	mu       sync.Mutex
@@ -86,79 +84,79 @@ func (l *NetLog) write(r netRecord) {
 		l.failures[strings.TrimSuffix(r.Target, ":443")] = r.Error
 	}
 	l.mu.Unlock()
-	sev, body, attrs := r.otlp()
-	l.Out.Emit("sbrt.net."+r.Event, r.Time, sev, body, attrs...)
+	sev, attrs := r.attrs()
+	l.Out.Emit("sbrt.net."+r.Event, r.Time, sev, attrs...)
 }
 
-func hostPort(host, port string, hp string) []*commonpb.KeyValue {
+func hostPort(host, port string, hp string) []jsonlog.Attr {
 	h, p, err := net.SplitHostPort(hp)
 	if err != nil {
-		return []*commonpb.KeyValue{otlp.Str(host, hp)}
+		return []jsonlog.Attr{jsonlog.Str(host, hp)}
 	}
 	n, err := strconv.Atoi(p)
 	if err != nil {
-		return []*commonpb.KeyValue{otlp.Str(host, hp)}
+		return []jsonlog.Attr{jsonlog.Str(host, hp)}
 	}
-	return []*commonpb.KeyValue{otlp.Str(host, h), otlp.Int(port, int64(n))}
+	return []jsonlog.Attr{jsonlog.Str(host, h), jsonlog.Int(port, int64(n))}
 }
 
-func headerAttrs(prefix string, h http.Header) []*commonpb.KeyValue {
+func headerAttrs(prefix string, h http.Header) []jsonlog.Attr {
 	keys := make([]string, 0, len(h))
 	for k := range h {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	attrs := make([]*commonpb.KeyValue, len(keys))
+	attrs := make([]jsonlog.Attr, len(keys))
 	for i, k := range keys {
-		attrs[i] = otlp.Strs(prefix+strings.ToLower(k), h[k])
+		attrs[i] = jsonlog.Strs(prefix+strings.ToLower(k), h[k])
 	}
 	return attrs
 }
 
-func (b *body) attr(key string) *commonpb.KeyValue {
-	kvs := []*commonpb.KeyValue{otlp.Int("size", b.Size)}
+func (b *body) attr(key string) jsonlog.Attr {
+	kvs := []jsonlog.Attr{jsonlog.Int("size", b.Size)}
 	if b.Text != "" {
-		kvs = append(kvs, otlp.Str("text", b.Text))
+		kvs = append(kvs, jsonlog.Str("text", b.Text))
 	}
 	if b.Base64 != "" {
-		kvs = append(kvs, otlp.Str("base64", b.Base64))
+		kvs = append(kvs, jsonlog.Str("base64", b.Base64))
 	}
 	if b.Encoding != "" {
-		kvs = append(kvs, otlp.Str("encoding", b.Encoding))
+		kvs = append(kvs, jsonlog.Str("encoding", b.Encoding))
 	}
 	if b.Truncated {
-		kvs = append(kvs, otlp.Bool("truncated", true))
+		kvs = append(kvs, jsonlog.Bool("truncated", true))
 	}
-	return otlp.KVs(key, kvs...)
+	return jsonlog.KVs(key, kvs...)
 }
 
-func (r *netRecord) otlp() (otlp.Severity, string, []*commonpb.KeyValue) {
-	attrs := []*commonpb.KeyValue{otlp.Int("sbrt.conn", int64(r.Conn))}
+func (r *netRecord) attrs() (jsonlog.Severity, []jsonlog.Attr) {
+	attrs := []jsonlog.Attr{jsonlog.Int("sbrt.conn", int64(r.Conn))}
 	attrs = append(attrs, hostPort("server.address", "server.port", r.Target)...)
 	if r.Addr != "" {
 		attrs = append(attrs, hostPort("network.peer.address", "network.peer.port", r.Addr)...)
 	}
 	if v, ok := strings.CutPrefix(r.TLS, "TLS "); ok {
-		attrs = append(attrs, otlp.Str("tls.protocol.name", "tls"), otlp.Str("tls.protocol.version", v))
+		attrs = append(attrs, jsonlog.Str("tls.protocol.name", "tls"), jsonlog.Str("tls.protocol.version", v))
 	} else if r.TLS != "" {
-		attrs = append(attrs, otlp.Str("tls.protocol.version", r.TLS))
+		attrs = append(attrs, jsonlog.Str("tls.protocol.version", r.TLS))
 	}
 	if r.ALPN != "" {
-		attrs = append(attrs, otlp.Str("tls.next_protocol", r.ALPN))
+		attrs = append(attrs, jsonlog.Str("tls.next_protocol", r.ALPN))
 	}
 	if v, ok := strings.CutPrefix(r.Proto, "HTTP/"); ok {
-		attrs = append(attrs, otlp.Str("network.protocol.name", "http"), otlp.Str("network.protocol.version", v))
+		attrs = append(attrs, jsonlog.Str("network.protocol.name", "http"), jsonlog.Str("network.protocol.version", v))
 	} else if r.Proto != "" {
-		attrs = append(attrs, otlp.Str("network.protocol.name", r.Proto))
+		attrs = append(attrs, jsonlog.Str("network.protocol.name", r.Proto))
 	}
 	if r.Method != "" {
-		attrs = append(attrs, otlp.Str("http.request.method", r.Method))
+		attrs = append(attrs, jsonlog.Str("http.request.method", r.Method))
 	}
 	if r.URL != "" {
-		attrs = append(attrs, otlp.Str("url.full", r.URL))
+		attrs = append(attrs, jsonlog.Str("url.full", r.URL))
 	}
 	if r.Status != 0 {
-		attrs = append(attrs, otlp.Int("http.response.status_code", int64(r.Status)))
+		attrs = append(attrs, jsonlog.Int("http.response.status_code", int64(r.Status)))
 	}
 	attrs = append(attrs, headerAttrs("http.request.header.", r.ReqHeaders)...)
 	attrs = append(attrs, headerAttrs("http.response.header.", r.RespHeaders)...)
@@ -169,27 +167,20 @@ func (r *netRecord) otlp() (otlp.Severity, string, []*commonpb.KeyValue) {
 		attrs = append(attrs, r.RespBody.attr("sbrt.http.response.body"))
 	}
 	if r.Sent != 0 {
-		attrs = append(attrs, otlp.Int("sbrt.bytes_sent", r.Sent))
+		attrs = append(attrs, jsonlog.Int("sbrt.bytes_sent", r.Sent))
 	}
 	if r.Received != 0 {
-		attrs = append(attrs, otlp.Int("sbrt.bytes_received", r.Received))
+		attrs = append(attrs, jsonlog.Int("sbrt.bytes_received", r.Received))
 	}
 	if r.Millis != 0 {
-		attrs = append(attrs, otlp.Int("sbrt.duration_ms", r.Millis))
+		attrs = append(attrs, jsonlog.Int("sbrt.duration_ms", r.Millis))
 	}
-	sev := otlp.Info
+	sev := jsonlog.Info
 	if r.Error != "" {
-		attrs = append(attrs, otlp.Str("error.message", r.Error))
-		sev = otlp.Warn
+		attrs = append(attrs, jsonlog.Str("error.message", r.Error))
+		sev = jsonlog.Warn
 	}
-	body := r.Event + " " + r.Target
-	if r.Event == "request" {
-		body = fmt.Sprintf("%s %s %d", r.Method, r.URL, r.Status)
-	}
-	if r.Error != "" {
-		body += ": " + r.Error
-	}
-	return sev, body, attrs
+	return sev, attrs
 }
 
 func (l *NetLog) Summary(limit int) []string {

@@ -21,7 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/leftmike/sbrt/otlp"
+	"github.com/leftmike/sbrt/jsonlog"
 )
 
 var sbrtBin string
@@ -588,7 +588,7 @@ func TestSandboxTraceDefault(t *testing.T) {
 	if procs := traceText(t, paths[0], "proc"); !strings.Contains(procs, " exec /usr/bin/sh ") {
 		t.Errorf("proc records:\n%s", procs)
 	}
-	events, err := otlp.ReadFile(paths[0])
+	events, err := jsonlog.ReadFile(paths[0])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -609,7 +609,7 @@ func TestSandboxTraceDefault(t *testing.T) {
 // --log-files and --log-procs logs used, so assertions can match text.
 func traceText(t *testing.T, path, typ string) string {
 	t.Helper()
-	events, err := otlp.ReadFile(path)
+	events, err := jsonlog.ReadFile(path)
 	if err != nil {
 		t.Fatalf("malformed trace: %v", err)
 	}

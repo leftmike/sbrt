@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/leftmike/sbrt/otlp"
+	"github.com/leftmike/sbrt/jsonlog"
 )
 
 func TestRedactHeaders(t *testing.T) {
@@ -118,7 +118,7 @@ func TestCaptureBody(t *testing.T) {
 }
 
 func TestNetLogSummary(t *testing.T) {
-	l := &NetLog{Out: otlp.NewWriter(io.Discard, nil)}
+	l := &NetLog{Out: jsonlog.NewWriter(io.Discard)}
 	if s := l.Summary(2); len(s) != 0 || l.Failures(2) != "" {
 		t.Errorf("empty: %q %q", s, l.Failures(2))
 	}

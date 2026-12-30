@@ -12,10 +12,8 @@ import (
 	"time"
 	"unicode"
 
-	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
-
 	"github.com/leftmike/sbrt/inner"
-	"github.com/leftmike/sbrt/otlp"
+	"github.com/leftmike/sbrt/jsonlog"
 	"github.com/leftmike/sbrt/policy"
 )
 
@@ -55,23 +53,23 @@ func (c *counter) sorted() ([]string, map[string]int) {
 
 type FileLog struct {
 	Policy *policy.Policy
-	Out    *otlp.Writer
+	Out    *jsonlog.Writer
 	missed counter
 }
 
 func (l *FileLog) add(now time.Time, r inner.Record) {
 	class := l.Policy.Classify(r.Path, SandboxLocal)
-	sev := otlp.Info
+	sev := jsonlog.Info
 	if class == policy.ClassDeny || class == policy.ClassOutside {
-		sev = otlp.Warn
+		sev = jsonlog.Warn
 		l.missed.add(r.Path)
 	}
-	attrs := []*commonpb.KeyValue{otlp.Int("process.pid", int64(r.Pid))}
+	attrs := []jsonlog.Attr{jsonlog.Int("process.pid", int64(r.Pid))}
 	if r.Syscall != "" {
-		attrs = append(attrs, otlp.Str("sbrt.syscall", r.Syscall))
+		attrs = append(attrs, jsonlog.Str("sbrt.syscall", r.Syscall))
 	}
-	attrs = append(attrs, otlp.Str("sbrt.file.class", class), otlp.Str("file.path", r.Path))
-	l.Out.Emit("sbrt.file", now, sev, strings.TrimSpace(r.Syscall+" "+r.Path), attrs...)
+	attrs = append(attrs, jsonlog.Str("sbrt.file.class", class), jsonlog.Str("file.path", r.Path))
+	l.Out.Emit("sbrt.file", now, sev, attrs...)
 }
 
 func (l *FileLog) Missed() []string {
@@ -80,47 +78,43 @@ func (l *FileLog) Missed() []string {
 }
 
 type ProcLog struct {
-	Out   *otlp.Writer
+	Out   *jsonlog.Writer
 	execs counter
 }
 
 func (l *ProcLog) add(now time.Time, r inner.Record) {
-	attrs := []*commonpb.KeyValue{otlp.Int("process.pid", int64(r.Pid))}
+	attrs := []jsonlog.Attr{jsonlog.Int("process.pid", int64(r.Pid))}
 	if r.PPid != 0 {
-		attrs = append(attrs, otlp.Int("process.parent_pid", int64(r.PPid)))
+		attrs = append(attrs, jsonlog.Int("process.parent_pid", int64(r.PPid)))
 	}
 	if r.Syscall != "" && r.Event != "exit" {
-		attrs = append(attrs, otlp.Str("sbrt.syscall", r.Syscall))
+		attrs = append(attrs, jsonlog.Str("sbrt.syscall", r.Syscall))
 	}
-	body := r.Event
 	switch r.Event {
 	case "exec":
-		attrs = append(attrs, otlp.Str("process.executable.path", r.Path))
+		attrs = append(attrs, jsonlog.Str("process.executable.path", r.Path))
 		if r.Argv != nil {
-			attrs = append(attrs, otlp.Strs("process.command_args", r.Argv))
+			attrs = append(attrs, jsonlog.Strs("process.command_args", r.Argv))
 		}
 		if r.Truncated {
-			attrs = append(attrs, otlp.Bool("sbrt.argv.truncated", true))
+			attrs = append(attrs, jsonlog.Bool("sbrt.argv.truncated", true))
 		}
 		if r.Cwd != "" {
-			attrs = append(attrs, otlp.Str("process.working_directory", r.Cwd))
+			attrs = append(attrs, jsonlog.Str("process.working_directory", r.Cwd))
 		}
-		body += " " + r.Path
 		l.execs.add(path.Base(r.Path))
 	case "fork":
 		if r.Flags != 0 {
-			attrs = append(attrs, otlp.Int("sbrt.clone_flags", int64(r.Flags)))
+			attrs = append(attrs, jsonlog.Int("sbrt.clone_flags", int64(r.Flags)))
 		}
 	case "signal":
-		attrs = append(attrs, otlp.Int("sbrt.signal", int64(r.Signal)), otlp.Int("sbrt.signal.target", int64(r.Target)))
-		body = fmt.Sprintf("signal %d to %d", r.Signal, r.Target)
+		attrs = append(attrs, jsonlog.Int("sbrt.signal", int64(r.Signal)), jsonlog.Int("sbrt.signal.target", int64(r.Target)))
 	case "exit":
-		attrs = append(attrs, otlp.Str("sbrt.exit_status", r.Status))
-		body += " " + r.Status
+		attrs = append(attrs, jsonlog.Str("sbrt.exit_status", r.Status))
 	default:
 		return
 	}
-	l.Out.Emit("sbrt.proc."+r.Event, now, otlp.Info, body, attrs...)
+	l.Out.Emit("sbrt.proc."+r.Event, now, jsonlog.Info, attrs...)
 }
 
 type RunRecord struct {
@@ -133,27 +127,25 @@ type RunRecord struct {
 	Error    string
 }
 
-func WriteRun(w *otlp.Writer, r RunRecord) error {
-	var attrs []*commonpb.KeyValue
+func WriteRun(w *jsonlog.Writer, r RunRecord, attrs ...jsonlog.Attr) error {
 	if r.Argv != nil {
-		attrs = append(attrs, otlp.Strs("process.command_args", r.Argv))
+		attrs = append(attrs, jsonlog.Strs("process.command_args", r.Argv))
 	}
 	if r.Cwd != "" {
-		attrs = append(attrs, otlp.Str("process.working_directory", r.Cwd))
+		attrs = append(attrs, jsonlog.Str("process.working_directory", r.Cwd))
 	}
 	if r.Config != "" {
-		attrs = append(attrs, otlp.Str("sbrt.config", r.Config))
+		attrs = append(attrs, jsonlog.Str("sbrt.config", r.Config))
 	}
-	sev, body := otlp.Info, "sbrt "+r.Event
+	sev := jsonlog.Info
 	if r.ExitCode != nil {
-		attrs = append(attrs, otlp.Int("process.exit.code", int64(*r.ExitCode)))
-		body += fmt.Sprintf(" exit %d", *r.ExitCode)
+		attrs = append(attrs, jsonlog.Int("process.exit.code", int64(*r.ExitCode)))
 	}
 	if r.Error != "" {
-		attrs = append(attrs, otlp.Str("error.message", r.Error))
-		sev, body = otlp.Error, body+": "+r.Error
+		attrs = append(attrs, jsonlog.Str("error.message", r.Error))
+		sev = jsonlog.Error
 	}
-	return w.Emit("sbrt.run."+r.Event, r.Time, sev, body, attrs...)
+	return w.Emit("sbrt.run."+r.Event, r.Time, sev, attrs...)
 }
 
 // logPath quotes paths that could break a summary line or be mistaken for a

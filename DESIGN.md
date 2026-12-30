@@ -78,8 +78,10 @@ Tracing is on by default, and it turns the proxy into a TLS-terminating one. Tha
 ## Tracing
 
 - **Not in the config.** The config describes what an agent may do, while tracing is about watching it, so it's controlled only by flags and an agent can't turn it off by editing a config.
-- **One file per run** under `~/.sbrt/trace`, in the OpenTelemetry file format: each line is an OTLP `LogsData` encoded with `protojson`, holding one log record whose `eventName` says what it is. Any OTLP tool can read it, such as the Collector's `otlpjsonfile` receiver.
-- **Log records, not spans.** A record is written when it happens; a span is written only when it ends, so a process span would have to hold its file accesses in memory until it exits and a crash would lose them. Without spans there are no trace or span IDs either, which OTLP JSON wants in hex but `protojson` would write in base64. Runs are told apart by the `service.instance.id` resource attribute. `sbrt` marshals `LogsData` rather than `ExportLogsServiceRequest` (the JSON is the same) so the gRPC service code isn't linked in. `~/.sbrt` is masked, so the sandbox can't read or rewrite traces, and the host writes them (mode 0600, since argv and bodies can hold secrets).
+- **One file per run** under `~/.sbrt/trace`, as flat JSON lines with OpenTelemetry attribute names. The OTLP file format was used before, but its envelope repeats the resource and scope on every line and wraps every value in its type. That made traces about four times larger and hard to query with `jq`. The cost is that OTLP tools such as the Collector can't read a trace directly.
+- **Run details are written once**, in `sbrt.run.start`, with a format version. There, sbrt's own pid is `sbrt.host_pid`, because every `process.pid` is a pid inside the sandbox.
+- **Events, not spans.** A record is written when it happens; a span is written only when it ends, so a process span would have to hold its file accesses in memory until it exits and a crash would lose them.
+- **The host writes the trace** (mode 0600, since argv and bodies can hold secrets), and `~/.sbrt` is masked, so the sandbox can't read or rewrite it.
 - **Tracing fails closed.** If seccomp user notification isn't available, `sbrt` refuses to run instead of running untraced.
 
 ### File and process records
