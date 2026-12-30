@@ -17,8 +17,60 @@ type PathArg struct {
 }
 
 type Traced struct {
-	Name  string
-	Paths []PathArg
+	Name   string
+	Access string
+	Paths  []PathArg
+}
+
+const (
+	AccessRead   = "read"
+	AccessWrite  = "write"
+	AccessCreate = "create"
+	AccessDelete = "delete"
+	AccessRename = "rename"
+	AccessLink   = "link"
+	AccessExec   = "exec"
+	AccessStat   = "stat"
+	AccessOther  = "other"
+
+	accessByFlags = ""
+)
+
+// These have the same values on amd64 and arm64.
+const (
+	oAccMode = 0x3
+	oCreat   = 0x40
+	oTrunc   = 0x200
+	oPath    = 0x200000
+	oTmpfile = 0x400000
+)
+
+// OpenFlags locates the open flags: an argument, or for openat2 the address of
+// a struct that starts with them.
+func (t Traced) OpenFlags() (arg int, inMemory, ok bool) {
+	switch t.Name {
+	case "open":
+		return 1, false, true
+	case "openat":
+		return 2, false, true
+	case "openat2":
+		return 2, true, true
+	}
+	return 0, false, false
+}
+
+func OpenAccess(flags uint64) string {
+	switch {
+	case flags&oPath != 0:
+		return AccessStat
+	case flags&oTmpfile != 0:
+		return AccessWrite
+	case flags&oCreat != 0:
+		return AccessCreate
+	case flags&(oAccMode|oTrunc) != 0:
+		return AccessWrite
+	}
+	return AccessRead
 }
 
 func p(path int) []PathArg         { return []PathArg{{CWD, path}} }
@@ -95,47 +147,47 @@ var traceX86_64 = traceTable{
 		435: {Name: "clone3", Event: EventFork, Argv: -1, Flags: 0, Target: -1, Sig: -1, Clone3: true},
 	},
 	syscalls: map[uint32]Traced{
-		2:   {"open", p(0)},
-		4:   {"stat", p(0)},
-		6:   {"lstat", p(0)},
-		21:  {"access", p(0)},
-		59:  {"execve", p(0)},
-		76:  {"truncate", p(0)},
-		80:  {"chdir", p(0)},
-		82:  {"rename", two(PathArg{CWD, 0}, PathArg{CWD, 1})},
-		83:  {"mkdir", p(0)},
-		84:  {"rmdir", p(0)},
-		85:  {"creat", p(0)},
-		86:  {"link", two(PathArg{CWD, 0}, PathArg{CWD, 1})},
-		87:  {"unlink", p(0)},
-		88:  {"symlink", p(1)},
-		89:  {"readlink", p(0)},
-		90:  {"chmod", p(0)},
-		92:  {"chown", p(0)},
-		94:  {"lchown", p(0)},
-		132: {"utime", p(0)},
-		133: {"mknod", p(0)},
-		235: {"utimes", p(0)},
-		257: {"openat", at(0, 1)},
-		258: {"mkdirat", at(0, 1)},
-		259: {"mknodat", at(0, 1)},
-		260: {"fchownat", at(0, 1)},
-		261: {"futimesat", at(0, 1)},
-		262: {"newfstatat", at(0, 1)},
-		263: {"unlinkat", at(0, 1)},
-		264: {"renameat", two(PathArg{0, 1}, PathArg{2, 3})},
-		265: {"linkat", two(PathArg{0, 1}, PathArg{2, 3})},
-		266: {"symlinkat", at(1, 2)},
-		267: {"readlinkat", at(0, 1)},
-		268: {"fchmodat", at(0, 1)},
-		269: {"faccessat", at(0, 1)},
-		280: {"utimensat", at(0, 1)},
-		316: {"renameat2", two(PathArg{0, 1}, PathArg{2, 3})},
-		322: {"execveat", at(0, 1)},
-		332: {"statx", at(0, 1)},
-		437: {"openat2", at(0, 1)},
-		439: {"faccessat2", at(0, 1)},
-		452: {"fchmodat2", at(0, 1)},
+		2:   {"open", accessByFlags, p(0)},
+		4:   {"stat", AccessStat, p(0)},
+		6:   {"lstat", AccessStat, p(0)},
+		21:  {"access", AccessStat, p(0)},
+		59:  {"execve", AccessExec, p(0)},
+		76:  {"truncate", AccessWrite, p(0)},
+		80:  {"chdir", AccessOther, p(0)},
+		82:  {"rename", AccessRename, two(PathArg{CWD, 0}, PathArg{CWD, 1})},
+		83:  {"mkdir", AccessCreate, p(0)},
+		84:  {"rmdir", AccessDelete, p(0)},
+		85:  {"creat", AccessCreate, p(0)},
+		86:  {"link", AccessLink, two(PathArg{CWD, 0}, PathArg{CWD, 1})},
+		87:  {"unlink", AccessDelete, p(0)},
+		88:  {"symlink", AccessCreate, p(1)},
+		89:  {"readlink", AccessStat, p(0)},
+		90:  {"chmod", AccessOther, p(0)},
+		92:  {"chown", AccessOther, p(0)},
+		94:  {"lchown", AccessOther, p(0)},
+		132: {"utime", AccessOther, p(0)},
+		133: {"mknod", AccessCreate, p(0)},
+		235: {"utimes", AccessOther, p(0)},
+		257: {"openat", accessByFlags, at(0, 1)},
+		258: {"mkdirat", AccessCreate, at(0, 1)},
+		259: {"mknodat", AccessCreate, at(0, 1)},
+		260: {"fchownat", AccessOther, at(0, 1)},
+		261: {"futimesat", AccessOther, at(0, 1)},
+		262: {"newfstatat", AccessStat, at(0, 1)},
+		263: {"unlinkat", AccessDelete, at(0, 1)},
+		264: {"renameat", AccessRename, two(PathArg{0, 1}, PathArg{2, 3})},
+		265: {"linkat", AccessLink, two(PathArg{0, 1}, PathArg{2, 3})},
+		266: {"symlinkat", AccessCreate, at(1, 2)},
+		267: {"readlinkat", AccessStat, at(0, 1)},
+		268: {"fchmodat", AccessOther, at(0, 1)},
+		269: {"faccessat", AccessStat, at(0, 1)},
+		280: {"utimensat", AccessOther, at(0, 1)},
+		316: {"renameat2", AccessRename, two(PathArg{0, 1}, PathArg{2, 3})},
+		322: {"execveat", AccessExec, at(0, 1)},
+		332: {"statx", AccessStat, at(0, 1)},
+		437: {"openat2", accessByFlags, at(0, 1)},
+		439: {"faccessat2", AccessStat, at(0, 1)},
+		452: {"fchmodat2", AccessOther, at(0, 1)},
 	},
 }
 
@@ -156,27 +208,27 @@ var traceARM64 = traceTable{
 		435: {Name: "clone3", Event: EventFork, Argv: -1, Flags: 0, Target: -1, Sig: -1, Clone3: true},
 	},
 	syscalls: map[uint32]Traced{
-		33:  {"mknodat", at(0, 1)},
-		34:  {"mkdirat", at(0, 1)},
-		35:  {"unlinkat", at(0, 1)},
-		36:  {"symlinkat", at(1, 2)},
-		37:  {"linkat", two(PathArg{0, 1}, PathArg{2, 3})},
-		45:  {"truncate", p(0)},
-		48:  {"faccessat", at(0, 1)},
-		49:  {"chdir", p(0)},
-		53:  {"fchmodat", at(0, 1)},
-		54:  {"fchownat", at(0, 1)},
-		56:  {"openat", at(0, 1)},
-		78:  {"readlinkat", at(0, 1)},
-		79:  {"newfstatat", at(0, 1)},
-		88:  {"utimensat", at(0, 1)},
-		221: {"execve", p(0)},
-		276: {"renameat2", two(PathArg{0, 1}, PathArg{2, 3})},
-		281: {"execveat", at(0, 1)},
-		291: {"statx", at(0, 1)},
-		437: {"openat2", at(0, 1)},
-		439: {"faccessat2", at(0, 1)},
-		452: {"fchmodat2", at(0, 1)},
+		33:  {"mknodat", AccessCreate, at(0, 1)},
+		34:  {"mkdirat", AccessCreate, at(0, 1)},
+		35:  {"unlinkat", AccessDelete, at(0, 1)},
+		36:  {"symlinkat", AccessCreate, at(1, 2)},
+		37:  {"linkat", AccessLink, two(PathArg{0, 1}, PathArg{2, 3})},
+		45:  {"truncate", AccessWrite, p(0)},
+		48:  {"faccessat", AccessStat, at(0, 1)},
+		49:  {"chdir", AccessOther, p(0)},
+		53:  {"fchmodat", AccessOther, at(0, 1)},
+		54:  {"fchownat", AccessOther, at(0, 1)},
+		56:  {"openat", accessByFlags, at(0, 1)},
+		78:  {"readlinkat", AccessStat, at(0, 1)},
+		79:  {"newfstatat", AccessStat, at(0, 1)},
+		88:  {"utimensat", AccessOther, at(0, 1)},
+		221: {"execve", AccessExec, p(0)},
+		276: {"renameat2", AccessRename, two(PathArg{0, 1}, PathArg{2, 3})},
+		281: {"execveat", AccessExec, at(0, 1)},
+		291: {"statx", AccessStat, at(0, 1)},
+		437: {"openat2", accessByFlags, at(0, 1)},
+		439: {"faccessat2", AccessStat, at(0, 1)},
+		452: {"fchmodat2", AccessOther, at(0, 1)},
 	},
 }
 

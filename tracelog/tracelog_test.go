@@ -155,3 +155,21 @@ func TestSharedTrace(t *testing.T) {
 		t.Errorf("records:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+func TestFileAccess(t *testing.T) {
+	in := strings.Join([]string{
+		`{"kind":"file","pid":2,"syscall":"openat","path":"/p/a","access":"read","open_flags":0}`,
+		`{"kind":"file","pid":2,"syscall":"rename","path":"/p/a","access":"rename","role":"from"}`,
+		`{"kind":"file","pid":2,"syscall":"rename","path":"/p/b","access":"rename","role":"to"}`,
+	}, "\n")
+	var out strings.Builder
+	p := &policy.Policy{Rules: []policy.Rule{{Path: "/p", Access: policy.Write}}}
+	Consume(strings.NewReader(in), &FileLog{Policy: p, Out: jsonlog.NewWriter(&out)}, nil, fixed)
+	want := `sbrt.file file.path="/p/a" process.pid="2" sbrt.file.access="read" sbrt.file.class="write" sbrt.file.flags="0" sbrt.syscall="openat"
+sbrt.file file.path="/p/a" process.pid="2" sbrt.file.access="rename" sbrt.file.class="write" sbrt.file.role="from" sbrt.syscall="rename"
+sbrt.file file.path="/p/b" process.pid="2" sbrt.file.access="rename" sbrt.file.class="write" sbrt.file.role="to" sbrt.syscall="rename"
+`
+	if got := render(t, out.String()); got != want {
+		t.Errorf("records:\n%s\nwant:\n%s", got, want)
+	}
+}

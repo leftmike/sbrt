@@ -19,6 +19,9 @@ type Record struct {
 	PPid      uint32   `json:"ppid,omitempty"`
 	Syscall   string   `json:"syscall,omitempty"`
 	Path      string   `json:"path,omitempty"`
+	Access    string   `json:"access,omitempty"`
+	OpenFlags *uint64  `json:"open_flags,omitempty"`
+	Role      string   `json:"role,omitempty"`
 	Event     string   `json:"event,omitempty"`
 	Argv      []string `json:"argv,omitempty"`
 	Truncated bool     `json:"truncated,omitempty"`

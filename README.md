@@ -75,11 +75,15 @@ Every run is traced to `~/.sbrt/trace/<time>-<pid>.jsonl` (mode 0600, in a 0700 
 Each line of the trace is one record, a flat JSON object. It starts with `time` (UTC, with nanoseconds), `event` and `severity` (WARN for denied or ungranted paths, blocked connections and failed requests; ERROR if the sandbox failed), followed by the event's attributes:
 
 ```json
-{"time":"2026-12-07T19:57:36.123456789Z","event":"sbrt.file","severity":"INFO","process.pid":42,"sbrt.syscall":"openat","sbrt.file.class":"write","file.path":"/home/me/x"}
+{"time":"2026-12-07T19:57:36.123456789Z","event":"sbrt.file","severity":"INFO","process.pid":42,"sbrt.syscall":"openat","sbrt.file.access":"create","sbrt.file.flags":577,"sbrt.file.class":"write","file.path":"/home/me/x"}
 ```
 
 - `sbrt.run.start`, `sbrt.run.end`: the first record has sbrt's arguments, the working directory, the config file, `service.version`, `service.instance.id` (unique per run), `sbrt.host_pid` (sbrt's own pid; every `process.pid` is one inside the sandbox) and `sbrt.trace.version` (the version of this format); the last has the exit code, or the error if the sandbox failed.
-- `sbrt.file`: each path the command tried to use, with the pid, the syscall and a class: `read`, `write`, `deny`, `outside` (not granted), `sbrt` or `sandbox`.
+- `sbrt.file`: each path the command tried to use, with the pid and the syscall.
+  - `sbrt.file.access` is what the call was for: `read`, `write`, `create`, `delete`, `rename`, `link`, `exec`, `stat` or `other` (changing directory, or a file's mode, owner or times). It's an attempt: the record is written before the call runs, so it doesn't say whether the call succeeded.
+  - `sbrt.file.flags` has the raw flags of an `open`. `create` means `O_CREAT` was set, so the file may already have existed.
+  - `sbrt.file.role` is `from` or `to` for the two records of a rename or hard link.
+  - `sbrt.file.class` is what your grants allow for the path: `read`, `write`, `deny`, `outside` (not granted), `sbrt` or `sandbox`.
 - `sbrt.proc.exec`, `.fork`, `.exit`, `.signal`: each exec (with its arguments and working directory), fork, exit and signal.
 - `sbrt.net.request`: each decrypted request with method, URL, status, headers (`http.request.header.*`) and the first 128 KiB of each body. `sbrt.net.connect`, `.tunnel`, `.deny` and `.tls_error` record connects, passthrough tunnels, blocked connections and failed TLS handshakes.
 

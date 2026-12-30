@@ -181,11 +181,7 @@ func (t *tracer) serve(listener int) {
 		nr := uint32(n.Data.Nr)
 		var records []Record
 		if f, ok := t.files[nr]; ok {
-			for _, pa := range f.Paths {
-				if path, ok := resolvePath(n.Pid, n.Data.Args, pa); ok {
-					records = append(records, Record{Kind: KindFile, Pid: n.Pid, Syscall: f.Name, Path: path})
-				}
-			}
+			records = fileRecords(n.Pid, n.Data.Args, f)
 		}
 		if p, ok := t.procs[nr]; ok {
 			if p.Event == seccomp.EventReap {
@@ -358,6 +354,38 @@ func waitable(waiter, tid uint32, args [6]uint64, p seccomp.Proc) ([]uint32, int
 		}
 	}
 	return nil, opts
+}
+
+func fileRecords(pid uint32, args [6]uint64, f seccomp.Traced) []Record {
+	access, flags := fileAccess(pid, args, f)
+	var records []Record
+	for i, pa := range f.Paths {
+		path, ok := resolvePath(pid, args, pa)
+		if !ok {
+			continue
+		}
+		rec := Record{Kind: KindFile, Pid: pid, Syscall: f.Name, Path: path, Access: access, OpenFlags: flags}
+		if len(f.Paths) == 2 {
+			rec.Role = [2]string{"from", "to"}[i]
+		}
+		records = append(records, rec)
+	}
+	return records
+}
+
+func fileAccess(pid uint32, args [6]uint64, f seccomp.Traced) (string, *uint64) {
+	arg, inMemory, ok := f.OpenFlags()
+	if !ok {
+		return f.Access, nil
+	}
+	flags := uint64(uint32(args[arg]))
+	if inMemory {
+		var err error
+		if flags, err = readUint64(pid, args[arg]); err != nil {
+			return seccomp.AccessOther, nil
+		}
+	}
+	return seccomp.OpenAccess(flags), &flags
 }
 
 func procRecord(tid uint32, args [6]uint64, p seccomp.Proc) (Record, bool) {

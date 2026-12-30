@@ -110,3 +110,56 @@ func TestTraceProcs(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenAccess(t *testing.T) {
+	const (
+		wronly = 0x1
+		rdwr   = 0x2
+		excl   = 0x80
+		append = 0x400
+		dirX86 = 0x10000
+		dirARM = 0x4000
+	)
+	for flags, want := range map[uint64]string{
+		0:                                 AccessRead,
+		0x80000:                           AccessRead,
+		dirX86:                            AccessRead,
+		dirARM:                            AccessRead,
+		wronly:                            AccessWrite,
+		rdwr:                              AccessWrite,
+		wronly | append:                   AccessWrite,
+		oTrunc:                            AccessWrite,
+		oCreat:                            AccessCreate,
+		wronly | oCreat | oTrunc:          AccessCreate,
+		rdwr | oCreat | excl:              AccessCreate,
+		wronly | oCreat | append:          AccessCreate,
+		oPath:                             AccessStat,
+		oPath | rdwr | oCreat:             AccessStat,
+		rdwr | oTmpfile | dirX86:          AccessWrite,
+		wronly | oTmpfile | dirARM | excl: AccessWrite,
+	} {
+		if got := OpenAccess(flags); got != want {
+			t.Errorf("%#x: got %s, want %s", flags, got, want)
+		}
+	}
+}
+
+func TestTracedAccess(t *testing.T) {
+	valid := map[string]bool{AccessWrite: true, AccessCreate: true, AccessDelete: true, AccessRename: true,
+		AccessLink: true, AccessExec: true, AccessStat: true, AccessOther: true}
+	byName := map[string]string{}
+	for goarch, table := range traceTables {
+		for _, s := range table.syscalls {
+			if _, _, opens := s.OpenFlags(); opens != (s.Access == accessByFlags) || !opens && !valid[s.Access] {
+				t.Errorf("%s %s: access %q", goarch, s.Name, s.Access)
+			}
+			if pair := s.Access == AccessRename || s.Access == AccessLink; pair != (len(s.Paths) == 2) {
+				t.Errorf("%s %s: access %q with %d paths", goarch, s.Name, s.Access, len(s.Paths))
+			}
+			if a, ok := byName[s.Name]; ok && a != s.Access {
+				t.Errorf("%s: access %q and %q", s.Name, a, s.Access)
+			}
+			byName[s.Name] = s.Access
+		}
+	}
+}

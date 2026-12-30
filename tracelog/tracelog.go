@@ -68,6 +68,15 @@ func (l *FileLog) add(now time.Time, r inner.Record) {
 	if r.Syscall != "" {
 		attrs = append(attrs, jsonlog.Str("sbrt.syscall", r.Syscall))
 	}
+	if r.Access != "" {
+		attrs = append(attrs, jsonlog.Str("sbrt.file.access", r.Access))
+	}
+	if r.OpenFlags != nil {
+		attrs = append(attrs, jsonlog.Int("sbrt.file.flags", int64(*r.OpenFlags)))
+	}
+	if r.Role != "" {
+		attrs = append(attrs, jsonlog.Str("sbrt.file.role", r.Role))
+	}
 	attrs = append(attrs, jsonlog.Str("sbrt.file.class", class), jsonlog.Str("file.path", r.Path))
 	l.Out.Emit("sbrt.file", now, sev, attrs...)
 }
