@@ -356,11 +356,15 @@ func waitable(waiter, tid uint32, args [6]uint64, p seccomp.Proc) ([]uint32, int
 	return nil, opts
 }
 
-func fileRecords(pid uint32, args [6]uint64, f seccomp.Traced) []Record {
-	access, flags := fileAccess(pid, args, f)
+func fileRecords(tid uint32, args [6]uint64, f seccomp.Traced) []Record {
+	pid := threadGroup(tid)
+	if pid == 0 {
+		return nil
+	}
+	access, flags := fileAccess(tid, args, f)
 	var records []Record
 	for i, pa := range f.Paths {
-		path, ok := resolvePath(pid, args, pa)
+		path, ok := resolvePath(tid, args, pa)
 		if !ok {
 			continue
 		}
@@ -668,7 +672,13 @@ func statusField(pid uint32, field string) uint32 {
 
 func parentPid(pid uint32) uint32 { return statusField(pid, "PPid") }
 
-func threadGroup(tid uint32) uint32 { return statusField(tid, "Tgid") }
+func threadGroup(tid uint32) uint32 {
+	// Signal 0 only checks, and much faster than /proc, that tid is a main thread.
+	if unix.Tgkill(int(tid), int(tid), 0) == nil {
+		return tid
+	}
+	return statusField(tid, "Tgid")
+}
 
 func pidfdTarget(pid uint32, fd int32) (int32, bool) {
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/fdinfo/%d", pid, fd))

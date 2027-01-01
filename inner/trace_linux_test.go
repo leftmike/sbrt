@@ -2,6 +2,7 @@ package inner
 
 import (
 	"os"
+	"strconv"
 	"testing"
 	"unsafe"
 
@@ -39,5 +40,25 @@ func TestReadCString(t *testing.T) {
 	mem[page-1] = 'z'
 	if _, err := readCString(f, base+uint64(page-3)); err == nil {
 		t.Error("expected an error when the string runs into an unmapped page")
+	}
+}
+
+func TestThreadGroup(t *testing.T) {
+	pid := uint32(os.Getpid())
+	if got := threadGroup(pid); got != pid {
+		t.Errorf("main thread: got %d, want %d", got, pid)
+	}
+	tasks, err := os.ReadDir("/proc/self/task")
+	if err != nil || len(tasks) < 2 {
+		t.Fatalf("want several threads: %v %v", tasks, err)
+	}
+	for _, task := range tasks {
+		tid, _ := strconv.ParseUint(task.Name(), 10, 32)
+		if got := threadGroup(uint32(tid)); got != pid {
+			t.Errorf("thread %d: got %d, want %d", tid, got, pid)
+		}
+	}
+	if got := threadGroup(1 << 30); got != 0 {
+		t.Errorf("no such thread: got %d", got)
 	}
 }
