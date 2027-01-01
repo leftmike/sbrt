@@ -30,6 +30,7 @@ Why `sbrt` is built the way it is. Most of these explain code that looks more co
   - Opening the listener from the host: entering the sandbox's network means joining its user namespace, which a multithreaded process (every Go program) can't do without cgo that runs before the runtime, as runc does.
   - A virtual network card with pasta or slirp4netns: an external dependency and a userspace network stack in the attack surface.
   - `socat` or a separate helper binary: another dependency or another file to ship.
+- **`__inner` is non-dumpable.** It runs as the same user as the command, in the same pid namespace, so the command could otherwise open its fds through `/proc/1/fd` and write made-up records to the trace pipe.
 - **The bridge holds no policy.** It copies bytes; every decision is made by the proxy on the host. Killing it only loses the sandbox its own network.
 - **The proxy runs only when `allow` is non-empty.** With no allow entries there is no proxy, socket or bridge, and programs fail closed.
 

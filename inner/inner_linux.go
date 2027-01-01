@@ -24,6 +24,11 @@ const (
 )
 
 func Main(args []string) int {
+	// Otherwise the command could write to our fds through /proc/1/fd.
+	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+		fmt.Fprintf(os.Stderr, "sbrt: set_dumpable: %v\n", err)
+		return 125
+	}
 	for fd := 3; fd <= LogFD; fd++ {
 		unix.CloseOnExec(fd)
 	}
