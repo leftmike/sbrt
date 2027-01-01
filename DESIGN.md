@@ -83,6 +83,8 @@ Tracing is on by default, and it turns the proxy into a TLS-terminating one. Tha
 - **Run details are written once**, in `sbrt.run.start`, with a format version. There, sbrt's own pid is `sbrt.host_pid`, because every `process.pid` is a pid inside the sandbox.
 - **Events, not spans.** A record is written when it happens; a span is written only when it ends, so a process span would have to hold its file accesses in memory until it exits and a crash would lose them.
 - **The host writes the trace** (mode 0600, since argv and bodies can hold secrets), and `~/.sbrt` is masked, so the sandbox can't read or rewrite it.
+- **Network records get their pid from `__inner`.** Only it can see the client, so when tracing it looks up the client's socket in `/proc` and sends the pid ahead of the client's data. The command can connect to the proxy's socket too, so the proxy believes a preamble only if `SO_PEERCRED` says the peer is `__inner`; other connections get no pid.
+- **A shared socket belongs to the ancestor.** A child holds all its parent's sockets between fork and exec, so of the processes holding a socket, the one with no ancestor among them is the one that connected. If there are several, the pid is left out rather than guessed.
 - **Tracing fails closed.** If seccomp user notification isn't available, `sbrt` refuses to run instead of running untraced.
 
 ### File and process records

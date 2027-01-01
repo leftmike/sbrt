@@ -31,6 +31,9 @@ type Proxy struct {
 	Roots       *x509.CertPool
 	NetLog      *NetLog
 	Passthrough []policy.HostPattern
+	// RelayPid waits for and returns the host pid of the sandbox's relay, whose
+	// connections start with a preamble. Nil if it doesn't send one.
+	RelayPid func() int
 
 	conns   atomic.Uint64
 	mu      sync.Mutex
@@ -175,7 +178,7 @@ func (p *Proxy) connect(ctx context.Context, hostport string) (net.Conn, error) 
 		p.blocked[net.JoinHostPort(host, portStr)]++
 		p.mu.Unlock()
 		p.logf("deny %s (%s)", hostport, d.Reason)
-		p.NetLog.write(netRecord{Time: time.Now(), Conn: connID(ctx), Event: "deny", Target: hostport, Error: d.Reason})
+		p.NetLog.write(netRecord{Time: time.Now(), Client: connOf(ctx), Event: "deny", Target: hostport, Error: d.Reason})
 		return nil, &deniedError{hostport, d.Reason}
 	}
 
@@ -247,8 +250,9 @@ func (p *Proxy) Serve(l net.Listener) error {
 		ErrorHandler:   recordError,
 	}
 	srv := &http.Server{
-		ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
-			return context.WithValue(ctx, connKey{}, p.conns.Add(1))
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			client, _ := c.(*clientConn)
+			return context.WithValue(ctx, connKey{}, connInfo{p.conns.Add(1), client})
 		},
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodConnect {
@@ -268,6 +272,9 @@ func (p *Proxy) Serve(l net.Listener) error {
 		}),
 		ReadHeaderTimeout: 30 * time.Second,
 		ErrorLog:          nil,
+	}
+	if p.RelayPid != nil {
+		l = clientListener{l, p.RelayPid}
 	}
 	p.mu.Lock()
 	if p.closed {
@@ -370,12 +377,12 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		if upR.Buffered() > 0 {
 			u = &bufConn{Conn: upstream, r: upR}
 		}
-		p.intercept(connID(r.Context()), c, u, host, port)
+		p.intercept(connOf(r.Context()), c, u, host, port)
 		return
 	}
 	start := time.Now()
 	sent, received := splice(client, buf.Reader, upstream, upR)
-	p.NetLog.write(netRecord{Time: start, Conn: connID(r.Context()), Event: "tunnel", Target: r.Host,
+	p.NetLog.write(netRecord{Time: start, Client: connOf(r.Context()), Event: "tunnel", Target: r.Host,
 		Addr: upstream.RemoteAddr().String(), Sent: sent, Received: received, Millis: time.Since(start).Milliseconds()})
 }
 

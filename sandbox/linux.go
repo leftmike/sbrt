@@ -193,7 +193,9 @@ func (b *bwrap) Run(ctx context.Context, p *policy.Policy, ro RunOptions) (int, 
 				return
 			}
 			if msg.ChildPid != nil {
-				childPid.Store(int64(*msg.ChildPid))
+				if childPid.CompareAndSwap(0, int64(*msg.ChildPid)) && ro.Started != nil {
+					ro.Started(*msg.ChildPid)
+				}
 			}
 			if msg.ExitCode != nil {
 				exitCode = *msg.ExitCode

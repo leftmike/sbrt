@@ -8,6 +8,10 @@ const (
 	LogFD       = 7
 )
 
+// PreambleSize is the length of what the relay sends the proxy before a
+// client's data when tracing: the client's pid, big-endian, or 0 if unknown.
+const PreambleSize = 4
+
 const (
 	KindFile = "file"
 	KindProc = "proc"

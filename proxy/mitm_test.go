@@ -72,7 +72,7 @@ func fromEvent(e jsonlog.Event) netRecord {
 	a := e.Attrs
 	str := func(k string) string { v, _ := a[k].(string); return v }
 	num := func(k string) int64 { v, _ := a[k].(int64); return v }
-	r := netRecord{Time: e.Time, Event: strings.TrimPrefix(e.Name, "sbrt.net."), Conn: uint64(num("sbrt.conn")),
+	r := netRecord{Time: e.Time, Event: strings.TrimPrefix(e.Name, "sbrt.net."), Client: connInfo{id: uint64(num("sbrt.conn"))},
 		Target: joinHostPort(a, "server.address", "server.port"), ALPN: str("tls.next_protocol"),
 		Method: str("http.request.method"), URL: str("url.full"), Status: int(num("http.response.status_code")),
 		ReqBody: fromBody(a["sbrt.http.request.body"]), RespBody: fromBody(a["sbrt.http.response.body"]),
@@ -232,7 +232,7 @@ func TestInterceptHTTP1AndHTTP2(t *testing.T) {
 	for i, proto := range []string{"HTTP/1.1", "HTTP/2.0"} {
 		r := recs[i]
 		if r.Method != "POST" || r.Status != 200 || r.Proto != proto ||
-			r.URL != e.url("/v1/messages?x=1") || r.Target != "example.com:"+e.port || r.Conn != conns[i].Conn {
+			r.URL != e.url("/v1/messages?x=1") || r.Target != "example.com:"+e.port || r.Client.id != conns[i].Client.id {
 			t.Errorf("record %d: %+v", i, r)
 		}
 		c := conns[i]
@@ -240,7 +240,7 @@ func TestInterceptHTTP1AndHTTP2(t *testing.T) {
 			t.Errorf("connect %d: %+v", i, c)
 		}
 	}
-	if recs[0].Conn == recs[1].Conn {
+	if recs[0].Client.id == recs[1].Client.id {
 		t.Error("separate client connections share a conn id")
 	}
 }
@@ -413,7 +413,7 @@ func TestPlainHTTPLogged(t *testing.T) {
 		recs[1].Status != http.StatusForbidden || !strings.Contains(recs[1].Error, "not in allow list") {
 		t.Errorf("records: %+v", all)
 	}
-	if len(denies) != 1 || denies[0].Target != "other.test:80" || denies[0].Conn != recs[1].Conn {
+	if len(denies) != 1 || denies[0].Target != "other.test:80" || denies[0].Client.id != recs[1].Client.id {
 		t.Errorf("deny records: %+v", denies)
 	}
 }

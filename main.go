@@ -307,6 +307,12 @@ func (a *app) cmdRun(args []string) (int, error) {
 			prx.NetLog = &proxy.NetLog{Out: trace, BodyLimit: proxy.DefaultBodyLimit}
 			prx.Passthrough = p.Passthrough
 		}
+		if tracing {
+			var relay int
+			started := make(chan struct{})
+			ro.Started = func(pid int) { relay = pid; close(started) }
+			prx.RelayPid = func() int { <-started; return relay }
+		}
 		if *verbose {
 			prx.Log = a.stderr
 		}

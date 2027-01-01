@@ -86,6 +86,7 @@ Each line of the trace is one record, a flat JSON object. It starts with `time` 
   - `sbrt.file.class` is what your grants allow for the path: `read`, `write`, `deny`, `outside` (not granted), `sbrt` or `sandbox`.
 - `sbrt.proc.exec`, `.fork`, `.exit`, `.signal`: each exec (with its arguments and working directory), fork, exit and signal.
 - `sbrt.net.request`: each decrypted request with method, URL, status, headers (`http.request.header.*`) and the first 128 KiB of each body. `sbrt.net.connect`, `.tunnel`, `.deny` and `.tls_error` record connects, passthrough tunnels, blocked connections and failed TLS handshakes.
+  - `sbrt.conn` numbers the client's connection to the proxy, and `process.pid` is the process that opened it. The pid is left out if the process was gone before it could be found, or if it connected to the proxy's socket directly instead of through `HTTP_PROXY`.
 
 Attributes use OpenTelemetry semantic convention names where there is one (`file.path`, `process.command_args`, `url.full`, …) and an `sbrt.` prefix otherwise. `jq` can select on them directly:
 

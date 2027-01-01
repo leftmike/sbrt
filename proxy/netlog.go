@@ -33,7 +33,7 @@ type NetLog struct {
 
 type netRecord struct {
 	Time        time.Time
-	Conn        uint64
+	Client      connInfo
 	Event       string
 	Target      string
 	Addr        string
@@ -131,7 +131,10 @@ func (b *body) attr(key string) jsonlog.Attr {
 }
 
 func (r *netRecord) attrs() (jsonlog.Severity, []jsonlog.Attr) {
-	attrs := []jsonlog.Attr{jsonlog.Int("sbrt.conn", int64(r.Conn))}
+	attrs := []jsonlog.Attr{jsonlog.Int("sbrt.conn", int64(r.Client.id))}
+	if pid := r.Client.pid(); pid != 0 {
+		attrs = append(attrs, jsonlog.Int("process.pid", int64(pid)))
+	}
 	attrs = append(attrs, hostPort("server.address", "server.port", r.Target)...)
 	if r.Addr != "" {
 		attrs = append(attrs, hostPort("network.peer.address", "network.peer.port", r.Addr)...)

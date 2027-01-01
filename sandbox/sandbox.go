@@ -24,6 +24,7 @@ type RunOptions struct {
 	TraceFiles bool
 	TraceProcs bool
 	Trace      func(io.Reader)
+	Started    func(pid int) // called with the host pid of __inner
 }
 
 type Sandbox interface {

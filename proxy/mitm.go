@@ -46,13 +46,6 @@ func (l *oneConnListener) Addr() net.Addr { return l.conn.LocalAddr() }
 
 type exchangeKey struct{}
 
-type connKey struct{}
-
-func connID(ctx context.Context) uint64 {
-	id, _ := ctx.Value(connKey{}).(uint64)
-	return id
-}
-
 type exchange struct {
 	rec     netRecord
 	logging bool
@@ -69,7 +62,7 @@ func (p *Proxy) begin(r *http.Request, target, rawURL string) (*exchange, *http.
 	x := &exchange{logging: p.NetLog != nil}
 	if x.logging {
 		x.limit = p.NetLog.BodyLimit
-		x.rec = netRecord{Time: time.Now(), Conn: connID(r.Context()), Event: "request", Target: target,
+		x.rec = netRecord{Time: time.Now(), Client: connOf(r.Context()), Event: "request", Target: target,
 			Proto: r.Proto, Method: r.Method, URL: redactURL(rawURL), ReqHeaders: redactHeaders(r.Header)}
 		if r.Body != nil && r.Body != http.NoBody {
 			x.req, x.reqEnc = &capture{limit: x.limit}, r.Header.Get("Content-Encoding")
@@ -141,11 +134,11 @@ func (p *Proxy) upstreamTLS(host string, protos []string) *tls.Config {
 // host. The upstream handshake runs inside the client's, so its ALPN choice is
 // what the client gets, and a bad upstream certificate fails the client's
 // handshake instead of being papered over.
-func (p *Proxy) intercept(conn uint64, client net.Conn, upstream net.Conn, host, port string) {
+func (p *Proxy) intercept(from connInfo, client net.Conn, upstream net.Conn, host, port string) {
 	target := net.JoinHostPort(host, port)
 	fail := func(err error) {
 		p.logf("tls %s: %v", target, err)
-		p.NetLog.write(netRecord{Time: time.Now(), Conn: conn, Event: "tls_error", Target: target, Error: err.Error()})
+		p.NetLog.write(netRecord{Time: time.Now(), Client: from, Event: "tls_error", Target: target, Error: err.Error()})
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
@@ -192,7 +185,7 @@ func (p *Proxy) intercept(conn uint64, client net.Conn, upstream net.Conn, host,
 	}
 	state := tc.ConnectionState()
 	proto := state.NegotiatedProtocol
-	p.NetLog.write(netRecord{Time: time.Now(), Conn: conn, Event: "connect", Target: target,
+	p.NetLog.write(netRecord{Time: time.Now(), Client: from, Event: "connect", Target: target,
 		Addr: upstream.RemoteAddr().String(), TLS: tls.VersionName(state.Version), ALPN: proto})
 
 	var mu sync.Mutex
@@ -250,7 +243,7 @@ func (p *Proxy) intercept(conn uint64, client net.Conn, upstream net.Conn, host,
 			}
 		},
 		ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
-			return context.WithValue(ctx, connKey{}, conn)
+			return context.WithValue(ctx, connKey{}, from)
 		},
 		ReadHeaderTimeout: handshakeTimeout,
 	}

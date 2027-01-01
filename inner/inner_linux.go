@@ -1,6 +1,7 @@
 package inner
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -59,7 +60,7 @@ flags:
 		}
 	}
 	if proxySocket != "" {
-		if err := startBridge(proxySocket); err != nil {
+		if err := startBridge(proxySocket, traceFiles || traceProcs); err != nil {
 			fmt.Fprintf(os.Stderr, "sbrt: proxy bridge: %v\n", err)
 			return 125
 		}
@@ -187,7 +188,7 @@ flags:
 	}
 }
 
-func startBridge(socket string) error {
+func startBridge(socket string, tracing bool) error {
 	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", ProxyPort))
 	if err != nil {
 		return err
@@ -198,17 +199,24 @@ func startBridge(socket string) error {
 			if err != nil {
 				return
 			}
-			go relay(c, socket)
+			go relay(c, socket, tracing)
 		}
 	}()
 	return nil
 }
 
-func relay(c net.Conn, socket string) {
+func relay(c net.Conn, socket string, tracing bool) {
 	u, err := net.Dial("unix", socket)
 	if err != nil {
 		c.Close()
 		return
+	}
+	if tracing {
+		if _, err := u.Write(binary.BigEndian.AppendUint32(nil, clientPid(c))); err != nil {
+			c.Close()
+			u.Close()
+			return
+		}
 	}
 	done := make(chan struct{}, 2)
 	pipe := func(dst, src net.Conn) {

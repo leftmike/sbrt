@@ -68,7 +68,16 @@ node -e "require('https').get('` + url + `/node', r => { r.resume(); console.log
 		t.Fatal(err)
 	}
 	var lines []string
+	execs := map[any]bool{}
 	for _, e := range events {
+		if e.Name == "sbrt.proc.exec" {
+			execs[e.Attrs["process.pid"]] = true
+		}
+	}
+	for _, e := range events {
+		if strings.HasPrefix(e.Name, "sbrt.net.") && !execs[e.Attrs["process.pid"]] {
+			t.Errorf("%s has pid %v, which ran nothing", e.Name, e.Attrs["process.pid"])
+		}
 		if strings.HasPrefix(e.Name, "sbrt.net.") {
 			lines = append(lines, fmt.Sprintf("%s %v", e.Name, e.Attrs))
 		}
