@@ -85,6 +85,7 @@ Each line of the trace is one record, a flat JSON object. It starts with `time` 
   - `sbrt.file.role` is `from` or `to` for the two records of a rename or hard link.
   - `sbrt.file.class` is what your grants allow for the path: `read`, `write`, `deny`, `outside` (not granted), `sbrt` or `sandbox`.
 - `sbrt.proc.exec`, `.fork`, `.exit`, `.signal`: each exec (with its arguments and working directory), fork, exit and signal.
+  - An exec also has `process.environment_variable.<name>` for `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` and `AI_AGENT`, if they're set. No other variable is ever recorded.
 - `sbrt.net.request`: each decrypted request with method, URL, status, headers (`http.request.header.*`) and the first 128 KiB of each body. `sbrt.net.connect`, `.tunnel`, `.deny` and `.tls_error` record connects, passthrough tunnels, blocked connections and failed TLS handshakes.
   - `sbrt.conn` numbers the client's connection to the proxy, and `process.pid` is the process that opened it. The pid is left out if the process was gone before it could be found, or if it connected to the proxy's socket directly instead of through `HTTP_PROXY`.
 
@@ -93,6 +94,15 @@ Attributes use OpenTelemetry semantic convention names where there is one (`file
 ```
 jq -c 'select(.event == "sbrt.file" and ."sbrt.file.class" == "deny")' ~/.sbrt/trace/latest
 ```
+
+To match a trace to an agent's own session:
+
+| Agent | Commands it runs | Requests it sends |
+|---|---|---|
+| Claude Code | `CLAUDE_CODE_SESSION_ID` | `x-claude-code-session-id` |
+| Codex | `CODEX_THREAD_ID` | `thread-id` |
+
+Both IDs are in the name of the agent's session file. gait has no session ID.
 
 When a run ends, `sbrt` lists the hosts it blocked and any hosts whose TLS interception failed:
 
@@ -108,7 +118,7 @@ Tracing needs Linux 5.5 or newer; on older kernels `sbrt` refuses to run unless 
 
 When the config allows any network access, the proxy decrypts HTTPS so it can trace requests. `sbrt` makes a new CA for each run, keeps its key in memory, and makes the sandbox trust it. It binds a bundle of your system roots plus that CA over the system CA bundle, and sets `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `REQUESTS_CA_BUNDLE`, `PIP_CERT`, `AWS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS`, which then can't be listed in `env`. The CA can only sign names in `network.allow`. The proxy checks each server's real certificate against your host's roots (including a host `SSL_CERT_FILE`), and refuses a request whose `Host` header or TLS server name differs from the host it connected to. Tunnels whose traffic isn't TLS pass through untouched.
 
-- **Secrets:** `Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, and headers or query parameters with names containing `token`, `secret`, `key`, `password`, `auth`, `sig`, `session` or `credential` are written as `<redacted N bytes>`. Bodies are not redacted and can hold secrets, such as OAuth token exchanges.
+- **Secrets:** `Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, and headers or query parameters with names containing `token`, `secret`, `key`, `password`, `auth`, `sig`, `session` or `credential` are written as `<redacted N bytes>`. The exception is `X-Claude-Code-Session-Id`, which is kept. Bodies are not redacted and can hold secrets, such as OAuth token exchanges.
 - **Passthrough:** clients that pin certificates, use client certificates, or ignore the variables above fail. The end-of-run summary lists those hosts. Add them to `network.passthrough` or `--passthrough-net` to tunnel them without decrypting; the trace then records only bytes sent and received.
 - **Not covered:** Java (its own keystore), Python code using `certifi` without `REQUESTS_CA_BUNDLE`, and programs that read OpenSSL's hashed `/etc/ssl/certs` directory instead of the bundle file. `--dry-run` shows the bundles and variables that would be set.
 

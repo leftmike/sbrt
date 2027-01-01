@@ -257,6 +257,9 @@ var redactedHeaders = map[string]bool{
 	"Authorization": true, "Proxy-Authorization": true, "Cookie": true, "Set-Cookie": true, "X-Api-Key": true,
 }
 
+// plainHeaders are kept despite their names.
+var plainHeaders = map[string]bool{"X-Claude-Code-Session-Id": true}
+
 var secretWords = []string{"token", "secret", "key", "password", "auth", "sig", "session", "credential"}
 
 func secretName(name string) bool {
@@ -277,7 +280,8 @@ func redactHeaders(h http.Header) http.Header {
 	}
 	out := make(http.Header, len(h))
 	for k, vs := range h {
-		if redactedHeaders[http.CanonicalHeaderKey(k)] || secretName(k) {
+		name := http.CanonicalHeaderKey(k)
+		if !plainHeaders[name] && (redactedHeaders[name] || secretName(k)) {
 			rs := make([]string, len(vs))
 			for i, v := range vs {
 				rs[i] = redacted(v)

@@ -18,20 +18,21 @@ const (
 )
 
 type Record struct {
-	Kind      string   `json:"kind"`
-	Pid       uint32   `json:"pid"`
-	PPid      uint32   `json:"ppid,omitempty"`
-	Syscall   string   `json:"syscall,omitempty"`
-	Path      string   `json:"path,omitempty"`
-	Access    string   `json:"access,omitempty"`
-	OpenFlags *uint64  `json:"open_flags,omitempty"`
-	Role      string   `json:"role,omitempty"`
-	Event     string   `json:"event,omitempty"`
-	Argv      []string `json:"argv,omitempty"`
-	Truncated bool     `json:"truncated,omitempty"`
-	Cwd       string   `json:"cwd,omitempty"`
-	Flags     uint64   `json:"flags,omitempty"`
-	Status    string   `json:"status,omitempty"`
-	Target    int32    `json:"target,omitempty"`
-	Signal    int      `json:"signal,omitempty"`
+	Kind      string            `json:"kind"`
+	Pid       uint32            `json:"pid"`
+	PPid      uint32            `json:"ppid,omitempty"`
+	Syscall   string            `json:"syscall,omitempty"`
+	Path      string            `json:"path,omitempty"`
+	Access    string            `json:"access,omitempty"`
+	OpenFlags *uint64           `json:"open_flags,omitempty"`
+	Role      string            `json:"role,omitempty"`
+	Event     string            `json:"event,omitempty"`
+	Argv      []string          `json:"argv,omitempty"`
+	Truncated bool              `json:"truncated,omitempty"`
+	Cwd       string            `json:"cwd,omitempty"`
+	Env       map[string]string `json:"env,omitempty"`
+	Flags     uint64            `json:"flags,omitempty"`
+	Status    string            `json:"status,omitempty"`
+	Target    int32             `json:"target,omitempty"`
+	Signal    int               `json:"signal,omitempty"`
 }

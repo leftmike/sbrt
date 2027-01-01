@@ -85,6 +85,7 @@ Tracing is on by default, and it turns the proxy into a TLS-terminating one. Tha
 - **The host writes the trace** (mode 0600, since argv and bodies can hold secrets), and `~/.sbrt` is masked, so the sandbox can't read or rewrite it.
 - **Network records get their pid from `__inner`.** Only it can see the client, so when tracing it looks up the client's socket in `/proc` and sends the pid ahead of the client's data. The command can connect to the proxy's socket too, so the proxy believes a preamble only if `SO_PEERCRED` says the peer is `__inner`; other connections get no pid.
 - **A shared socket belongs to the ancestor.** A child holds all its parent's sockets between fork and exec, so of the processes holding a socket, the one with no ancestor among them is the one that connected. If there are several, the pid is left out rather than guessed.
+- **Agent session IDs come from fixed lists in the code**, not the config, because the lists decide what gets written to the trace. `__inner` picks the variables out, so the rest of the environment, which holds secrets, never leaves the sandbox. Codex's `session-id` header stays redacted: the name is generic enough for another client to use for a credential, and its `thread-id` is already readable.
 - **Tracing fails closed.** If seccomp user notification isn't available, `sbrt` refuses to run instead of running untraced.
 
 ### File and process records

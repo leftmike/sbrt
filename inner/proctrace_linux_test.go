@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"runtime"
@@ -73,6 +74,43 @@ func TestDecodeArgv(t *testing.T) {
 		argv, truncated := decodeArgv(m, c.addr)
 		if strings.Join(argv, "|") != strings.Join(c.want, "|") || len(argv) != len(c.want) || truncated != c.truncated {
 			t.Errorf("%s: %q truncated=%v, want %q truncated=%v", c.name, argv, truncated, c.want, c.truncated)
+		}
+	}
+}
+
+func TestDecodeEnv(t *testing.T) {
+	m := &fakeMem{segs: map[uint64][]byte{}}
+	str := uint64(0x100000)
+	array := func(addr uint64, vars ...string) {
+		var addrs []uint64
+		for _, v := range vars {
+			m.put(str, cstr(v))
+			addrs = append(addrs, str)
+			str += 0x10000
+		}
+		m.put(addr, ptrs(append(addrs, 0)...))
+	}
+	long := strings.Repeat("x", 2*envVarMax)
+	array(0x1000, "PATH=/bin", "LS_COLORS="+long, "CLAUDE_CODE_MESSAGING_TOKEN=secret", "CLAUDE_CODE_SESSION_ID=s=1",
+		"CLAUDE_CODE_SESSION_ID=s2", "CODEX_THREAD_ID=t1", "NOVALUE", "")
+	array(0x2000, "AI_AGENT="+long, "XAI_AGENT=a", "AI_AGENT_KEY=b", "ai_agent=c", "AI_AGENT")
+	m.put(0x3000, ptrs(0x9, 0))
+	array(0x4000, "AI_AGENT=")
+
+	for _, c := range []struct {
+		name string
+		addr uint64
+		want map[string]string
+	}{
+		{"listed among others", 0x1000, map[string]string{"CLAUDE_CODE_SESSION_ID": "s=1", "CODEX_THREAD_ID": "t1"}},
+		{"too long or only similar", 0x2000, nil},
+		{"unmapped string", 0x3000, nil},
+		{"empty value", 0x4000, map[string]string{"AI_AGENT": ""}},
+		{"null", 0, nil},
+		{"unmapped", 0x8000, nil},
+	} {
+		if got := decodeEnv(m, c.addr); !maps.Equal(got, c.want) {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}
 }
@@ -159,11 +197,20 @@ func TestProcRecordFromOwnMemory(t *testing.T) {
 	var args [6]uint64
 	args[execve.Path.Path] = uint64(uintptr(unsafe.Pointer(&path[0])))
 	args[execve.Argv] = uint64(uintptr(unsafe.Pointer(&argv[0])))
+	e0, e1 := cstr("SECRET=x"), cstr("CODEX_THREAD_ID=t1")
+	envp := []uint64{uint64(uintptr(unsafe.Pointer(&e0[0]))), uint64(uintptr(unsafe.Pointer(&e1[0]))), 0}
+	args[2] = uint64(uintptr(unsafe.Pointer(&envp[0])))
 	rec, ok = procRecord(pid, args, execve)
 	cwd, _ := os.Getwd()
 	if !ok || rec.Path != "/usr/bin/git" || strings.Join(rec.Argv, " ") != "git push" || rec.Cwd != cwd {
 		t.Errorf("execve: %+v %v", rec, ok)
 	}
+	if !maps.Equal(rec.Env, map[string]string{"CODEX_THREAD_ID": "t1"}) {
+		t.Errorf("execve environment: %v", rec.Env)
+	}
+	runtime.KeepAlive(e0)
+	runtime.KeepAlive(e1)
+	runtime.KeepAlive(envp)
 	runtime.KeepAlive(path)
 	runtime.KeepAlive(a0)
 	runtime.KeepAlive(a1)

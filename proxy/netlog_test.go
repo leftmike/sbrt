@@ -15,22 +15,29 @@ import (
 
 func TestRedactHeaders(t *testing.T) {
 	h := http.Header{
-		"Authorization":     {"Bearer sk-123"},
-		"X-Api-Key":         {"sk-ant-abc"},
-		"Cookie":            {"a=b"},
-		"Set-Cookie":        {"s=1", "t=2"},
-		"X-Goog-Session-Id": {"xyz"},
-		"X-Csrf-Token":      {"tok"},
-		"Anthropic-Version": {"2023-06-01"},
-		"Content-Type":      {"application/json"},
+		"Authorization":                  {"Bearer sk-123"},
+		"X-Api-Key":                      {"sk-ant-abc"},
+		"Cookie":                         {"a=b"},
+		"Set-Cookie":                     {"s=1", "t=2"},
+		"X-Goog-Session-Id":              {"xyz"},
+		"Session-Id":                     {"abc"},
+		"X-Claude-Code-Session-Id-Token": {"abc"},
+		"X-Claude-Code-Session-Id":       {"0123-4567"},
+		"X-Csrf-Token":                   {"tok"},
+		"Anthropic-Version":              {"2023-06-01"},
+		"Content-Type":                   {"application/json"},
 	}
 	got := redactHeaders(h)
-	for _, k := range []string{"Authorization", "X-Api-Key", "Cookie", "Set-Cookie", "X-Goog-Session-Id", "X-Csrf-Token"} {
+	for _, k := range []string{"Authorization", "X-Api-Key", "Cookie", "Set-Cookie", "X-Goog-Session-Id", "X-Csrf-Token",
+		"Session-Id", "X-Claude-Code-Session-Id-Token"} {
 		for i, v := range got[k] {
 			if v != fmt.Sprintf("<redacted %d bytes>", len(h[k][i])) {
 				t.Errorf("%s: %q", k, v)
 			}
 		}
+	}
+	if got.Get("X-Claude-Code-Session-Id") != "0123-4567" {
+		t.Errorf("Claude's session ID was redacted: %v", got)
 	}
 	if got.Get("Anthropic-Version") != "2023-06-01" || got.Get("Content-Type") != "application/json" {
 		t.Errorf("harmless headers changed: %v", got)

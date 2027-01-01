@@ -406,6 +406,7 @@ func procRecord(tid uint32, args [6]uint64, p seccomp.Proc) (Record, bool) {
 		}
 		rec.Path = path
 		rec.Argv, rec.Truncated = readArgv(tid, args[p.Argv])
+		rec.Env = readEnv(tid, args[p.Argv+1])
 		rec.Cwd, _ = os.Readlink(fmt.Sprintf("/proc/%d/cwd", tid))
 	case seccomp.EventFork:
 		if p.Clone3 {
@@ -733,6 +734,55 @@ func decodeArgv(mem io.ReaderAt, addr uint64) ([]string, bool) {
 		total += len(s) + 9
 		argv = append(argv, s)
 	}
+}
+
+// tracedEnv lists the only environment variables that are recorded. It isn't in
+// the config because others, such as CLAUDE_CODE_MESSAGING_TOKEN, are secrets.
+var tracedEnv = map[string]bool{
+	"AI_AGENT":               true,
+	"CLAUDE_CODE_SESSION_ID": true,
+	"CODEX_THREAD_ID":        true,
+}
+
+const (
+	envMax    = 4096
+	envVarMax = 256
+)
+
+func readEnv(pid uint32, addr uint64) map[string]string {
+	f, err := openMem(pid)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	return decodeEnv(f, addr)
+}
+
+// decodeEnv picks the traced variables out of a NULL-terminated array of
+// NAME=value pointers. Like getenv, it takes the first of any duplicates.
+func decodeEnv(mem io.ReaderAt, addr uint64) map[string]string {
+	if addr == 0 {
+		return nil
+	}
+	env := map[string]string{}
+	for i := 0; i < envMax && len(env) < len(tracedEnv); i++ {
+		p, err := decodeUint64(mem, addr+uint64(8*i))
+		if err != nil || p == 0 {
+			break
+		}
+		s, err := readCStringMax(mem, p, envVarMax)
+		if errors.Is(err, errTooLong) {
+			continue
+		}
+		if err != nil {
+			break
+		}
+		name, value, ok := strings.Cut(s, "=")
+		if _, dup := env[name]; ok && !dup && tracedEnv[name] {
+			env[name] = value
+		}
+	}
+	return env
 }
 
 func readUint64(pid uint32, addr uint64) (uint64, error) {

@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -110,6 +112,9 @@ func (l *ProcLog) add(now time.Time, r inner.Record) {
 		}
 		if r.Cwd != "" {
 			attrs = append(attrs, jsonlog.Str("process.working_directory", r.Cwd))
+		}
+		for _, name := range slices.Sorted(maps.Keys(r.Env)) {
+			attrs = append(attrs, jsonlog.Str("process.environment_variable."+name, r.Env[name]))
 		}
 		l.execs.add(path.Base(r.Path))
 	case "fork":
